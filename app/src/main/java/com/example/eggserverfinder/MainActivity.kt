@@ -36,13 +36,15 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import kotlin.concurrent.thread
 
 data class RobloxServer(
     val id: String,
     val playing: Int,
     val maxPlayers: Int,
-    val ping: Int
+    val ping: Int,
+    val fps: Double
 )
 
 data class HttpResult(
@@ -51,35 +53,18 @@ data class HttpResult(
     val retryAfterSec: Long
 )
 
-enum class RankMode {
-    PAGE_ORDER,
-    PING_FIRST,
-    PLAYERS_FIRST
-}
-
-data class SortConfig(
-    val apiSortOrder: String,
-    val rankMode: RankMode,
-    val label: String
-)
-
 object ServerHelper {
     const val DEFAULT_PLACE_ID = "114667206840982"
+    const val DEFAULT_MAX_PING = 100
     const val COOLDOWN_MS = 5 * 60 * 1000L
     const val CACHE_VALID_MS = 3 * 60 * 1000L
+    const val CACHE_VERSION = 2
     const val PREF_HISTORY = "joined_servers_history"
     const val PREF_SETTINGS = "app_settings"
     const val PREF_CACHE = "server_list_cache"
 
-    val SORT_MODES = listOf(
-        SortConfig("Asc", RankMode.PAGE_ORDER, "Asc: ไล่หน้า 1→N (คัดหน้าละ 2 Ping ต่ำสุด)"),
-        SortConfig("Asc", RankMode.PING_FIRST, "Asc: รวมทุกหน้า เอา Ping ต่ำสุดขึ้นก่อน"),
-        SortConfig("Asc", RankMode.PLAYERS_FIRST, "Asc: รวมทุกหน้า เอาคนน้อยสุดขึ้นก่อน"),
-        SortConfig("Desc", RankMode.PLAYERS_FIRST, "Desc: มากไปน้อย (เอาคนน้อยสุดขึ้นก่อน)")
-    )
-
-    fun getSortConfig(index: Int): SortConfig {
-        return SORT_MODES.getOrElse(index) { SORT_MODES[0] }
+    fun fmtFps(fps: Double): String {
+        return if (fps >= 90.0) "-" else String.format(Locale.US, "%.1f", fps)
     }
 
     @Synchronized
@@ -108,53 +93,48 @@ object ServerHelper {
             .apply()
     }
 
-    fun pickTop2FromPage(
-        pageServers: List<RobloxServer>,
-        recentIds: Set<String>,
-        seenIds: Set<String>,
-        rankMode: RankMode
-    ): List<RobloxServer> {
-        val filtered = pageServers.filter {
-            it.playing < it.maxPlayers && !recentIds.contains(it.id) && !seenIds.contains(it.id)
-        }
-        val comparator = when (rankMode) {
-            RankMode.PLAYERS_FIRST -> compareBy<RobloxServer> { it.playing }.thenBy { it.ping }
-            else -> compareBy<RobloxServer> { it.ping }.thenBy { it.playing }
-        }
-        return filtered.sortedWith(comparator).take(2)
+    // 1) คนน้อยสุด -> 2) Ping น้อยสุด -> 3) FPS น้อยสุด
+    fun sortGroupedServers(servers: List<RobloxServer>): List<RobloxServer> {
+        return servers.sortedWith(
+            compareBy<RobloxServer> { it.playing }
+                .thenBy { it.ping }
+                .thenBy { it.fps }
+        )
     }
 
-    fun filterAvailableServers(
+    fun filterAvailable(
         context: Context,
         servers: List<RobloxServer>,
-        rankMode: RankMode
+        maxPing: Int
     ): List<RobloxServer> {
         val recentIds = getActiveHistoryIds(context)
-        val available = servers.filter { it.playing < it.maxPlayers && !recentIds.contains(it.id) }
-        return when (rankMode) {
-            RankMode.PAGE_ORDER -> available
-            RankMode.PING_FIRST -> available.sortedWith(compareBy<RobloxServer> { it.ping }.thenBy { it.playing })
-            RankMode.PLAYERS_FIRST -> available.sortedWith(compareBy<RobloxServer> { it.playing }.thenBy { it.ping })
-        }
+        return sortGroupedServers(
+            servers.filter {
+                it.playing < it.maxPlayers &&
+                it.ping <= maxPing &&
+                !recentIds.contains(it.id)
+            }
+        )
     }
 
     @Synchronized
     fun loadValidCache(
         context: Context,
         placeId: String,
-        sortModeIndex: Int,
-        maxPages: Int
+        maxPages: Int,
+        maxPing: Int
     ): List<RobloxServer> {
         val prefs = context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
+        val cachedVer = prefs.getInt("cache_ver", 0)
         val cachedPlace = prefs.getString("place_id", "") ?: ""
-        val cachedMode = prefs.getInt("sort_mode_index", -1)
         val cachedPages = prefs.getInt("max_pages", 0)
+        val cachedPing = prefs.getInt("max_ping", -1)
         val cachedTime = prefs.getLong("cache_time", 0L)
         val cachedJson = prefs.getString("servers_json", "") ?: ""
 
-        if (cachedPlace == placeId && cachedMode == sortModeIndex &&
-            cachedPages == maxPages && now - cachedTime < CACHE_VALID_MS && cachedJson.isNotEmpty()
+        if (cachedVer == CACHE_VERSION && cachedPlace == placeId && cachedPages == maxPages &&
+            cachedPing == maxPing && now - cachedTime < CACHE_VALID_MS && cachedJson.isNotEmpty()
         ) {
             return parseServerJson(cachedJson)
         }
@@ -165,8 +145,8 @@ object ServerHelper {
     fun saveCache(
         context: Context,
         placeId: String,
-        sortModeIndex: Int,
         maxPages: Int,
+        maxPing: Int,
         servers: List<RobloxServer>
     ) {
         val prefs = context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE)
@@ -177,12 +157,14 @@ object ServerHelper {
                 put("playing", s.playing)
                 put("maxPlayers", s.maxPlayers)
                 put("ping", s.ping)
+                put("fps", s.fps)
             })
         }
         prefs.edit()
+            .putInt("cache_ver", CACHE_VERSION)
             .putString("place_id", placeId)
-            .putInt("sort_mode_index", sortModeIndex)
             .putInt("max_pages", maxPages)
+            .putInt("max_ping", maxPing)
             .putLong("cache_time", System.currentTimeMillis())
             .putString("servers_json", arr.toString())
             .apply()
@@ -199,7 +181,8 @@ object ServerHelper {
                         id = o.getString("id"),
                         playing = o.getInt("playing"),
                         maxPlayers = o.getInt("maxPlayers"),
-                        ping = o.getInt("ping")
+                        ping = o.getInt("ping"),
+                        fps = o.optDouble("fps", 99.0)
                     )
                 )
             }
@@ -209,13 +192,11 @@ object ServerHelper {
         }
     }
 
-    fun buildUrl(placeId: String, sortOrder: String, cursor: String?): String {
+    fun buildAscUrl(placeId: String, cursor: String?): String {
         return buildString {
             append("https://games.roblox.com/v1/games/")
             append(placeId)
-            append("/servers/Public?sortOrder=")
-            append(sortOrder)
-            append("&excludeFullGames=true&limit=100")
+            append("/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100")
             if (!cursor.isNullOrEmpty()) {
                 append("&cursor=").append(Uri.encode(cursor))
             }
@@ -232,7 +213,8 @@ object ServerHelper {
                 val playing = if (obj.isNull("playing")) 999 else obj.optInt("playing", 999)
                 val maxPlayers = if (obj.isNull("maxPlayers")) 0 else obj.optInt("maxPlayers", 0)
                 val ping = if (obj.isNull("ping")) 9999 else obj.optInt("ping", 9999)
-                list.add(RobloxServer(id, playing, maxPlayers, ping))
+                val fps = if (obj.isNull("fps")) 99.0 else obj.optDouble("fps", 99.0)
+                list.add(RobloxServer(id, playing, maxPlayers, ping, fps))
             }
         }
         return list
@@ -274,6 +256,13 @@ object ServerHelper {
             false
         }
     }
+
+    fun makePill(colorHex: String, radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(colorHex))
+            cornerRadius = radius
+        }
+    }
 }
 
 class MainActivity : Activity() {
@@ -284,7 +273,7 @@ class MainActivity : Activity() {
 
     private lateinit var etPlaceId: EditText
     private lateinit var etCookie: EditText
-    private lateinit var spinnerSortMode: Spinner
+    private lateinit var etMaxPing: EditText
     private lateinit var spinnerMaxPages: Spinner
     private lateinit var cbAutoJoin: CheckBox
     private lateinit var btnLoginWeb: Button
@@ -295,9 +284,15 @@ class MainActivity : Activity() {
     private lateinit var btnClearCache: Button
     private lateinit var btnClearHistory: Button
     private lateinit var tvStatus: TextView
+    private lateinit var chipScroll: HorizontalScrollView
+    private lateinit var chipLayout: LinearLayout
     private lateinit var resultsLayout: LinearLayout
 
     private var lastJobId: String = ""
+    private var currentServers: List<RobloxServer> = emptyList()
+    private var selectedPlayerFilter: Int? = null
+    private var activePlaceId: String = ServerHelper.DEFAULT_PLACE_ID
+
     @Volatile
     private var stopScanRequested = false
 
@@ -305,7 +300,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         try {
-            val settingsPrefs = getSharedPreferences(ServerHelper.PREF_SETTINGS, Context.MODE_PRIVATE)
+            val prefs = getSharedPreferences(ServerHelper.PREF_SETTINGS, Context.MODE_PRIVATE)
             val rootFrame = FrameLayout(this)
 
             scrollView = ScrollView(this)
@@ -315,46 +310,48 @@ class MainActivity : Activity() {
             }
 
             val tvTitle = TextView(this).apply {
-                text = "Egg Server Finder"
-                textSize = 20f
+                text = "Egg Server Finder (คน + Ping + FPS)"
+                textSize = 19f
                 setPadding(0, 0, 0, 16)
             }
 
             etPlaceId = EditText(this).apply {
                 hint = "Place ID"
-                setText(settingsPrefs.getString("place_id", ServerHelper.DEFAULT_PLACE_ID))
+                setText(prefs.getString("place_id", ServerHelper.DEFAULT_PLACE_ID))
             }
 
             etCookie = EditText(this).apply {
-                hint = "Cookie (.ROBLOSECURITY) - กดปุ่มล็อกอินด้านล่าง"
+                hint = "Cookie (.ROBLOSECURITY)"
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                setText(settingsPrefs.getString("cookie", ""))
+                setText(prefs.getString("cookie", ""))
             }
 
             btnLoginWeb = Button(this).apply {
                 text = "ล็อกอิน Roblox (Pre-login ดึง Cookie)"
             }
 
-            val tvSortLabel = TextView(this).apply {
-                text = "เลือกโหมดการโหลด & เรียงลำดับ:"
-                textSize = 13f
-                setPadding(0, 12, 0, 2)
+            val pingRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 10, 0, 4)
             }
-
-            spinnerSortMode = Spinner(this).apply {
-                adapter = ArrayAdapter(
-                    this@MainActivity,
-                    android.R.layout.simple_spinner_dropdown_item,
-                    ServerHelper.SORT_MODES.map { it.label }
-                )
-                val savedMode = settingsPrefs.getInt("sort_mode_index", 0)
-                setSelection(savedMode.coerceIn(0, ServerHelper.SORT_MODES.lastIndex))
+            val tvPingLabel = TextView(this).apply {
+                text = "Ping สูงสุดไม่เกิน (ms): "
+                textSize = 14f
             }
+            etMaxPing = EditText(this).apply {
+                hint = "100"
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setText(prefs.getInt("max_ping", ServerHelper.DEFAULT_MAX_PING).toString())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            pingRow.addView(tvPingLabel)
+            pingRow.addView(etMaxPing)
 
             val tvPageLabel = TextView(this).apply {
-                text = "จำนวนหน้าที่จะสแกน (100 ห้อง/หน้า):"
+                text = "จำนวนหน้าที่จะสแกน (ดึงทั้งหมดทุกห้องในหน้า):"
                 textSize = 13f
-                setPadding(0, 10, 0, 2)
+                setPadding(0, 8, 0, 2)
             }
 
             spinnerMaxPages = Spinner(this).apply {
@@ -363,17 +360,17 @@ class MainActivity : Activity() {
                     android.R.layout.simple_spinner_dropdown_item,
                     (1..7).map { "สแกนสูงสุด $it หน้า (${it * 100} ห้อง)" }
                 )
-                val savedPages = settingsPrefs.getInt("max_pages", 7)
+                val savedPages = prefs.getInt("max_pages", 7)
                 setSelection((savedPages - 1).coerceIn(0, 6))
             }
 
             cbAutoJoin = CheckBox(this).apply {
-                text = "เจอห้องแรกแล้วเข้าอัตโนมัติ (ไม่ต้องรอจบ)"
+                text = "เจอห้องแรกแล้วเข้าอัตโนมัติ"
                 isChecked = false
             }
 
             btnOverlay = Button(this).apply {
-                text = "เปิดหน้าต่างลอย (ทับเกม Roblox)"
+                text = "เปิดหน้าต่างลอย (สแกน / ย้าย)"
             }
 
             val actionRow = LinearLayout(this).apply {
@@ -381,7 +378,7 @@ class MainActivity : Activity() {
             }
 
             btnFindJoin = Button(this).apply {
-                text = "ค้นหา (กดเข้าได้เลยไม่ต้องรอจบ)"
+                text = "ค้นหา (เรียงใหม่ทุกหน้า)"
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
@@ -408,8 +405,17 @@ class MainActivity : Activity() {
 
             tvStatus = TextView(this).apply {
                 text = "พร้อมทำงาน..."
-                textSize = 15f
-                setPadding(0, 20, 0, 16)
+                textSize = 14f
+                setPadding(0, 16, 0, 12)
+            }
+
+            chipLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            chipScroll = HorizontalScrollView(this).apply {
+                visibility = View.GONE
+                setPadding(0, 0, 0, 14)
+                addView(chipLayout)
             }
 
             resultsLayout = LinearLayout(this).apply {
@@ -420,8 +426,7 @@ class MainActivity : Activity() {
             layout.addView(etPlaceId)
             layout.addView(etCookie)
             layout.addView(btnLoginWeb)
-            layout.addView(tvSortLabel)
-            layout.addView(spinnerSortMode)
+            layout.addView(pingRow)
             layout.addView(tvPageLabel)
             layout.addView(spinnerMaxPages)
             layout.addView(cbAutoJoin)
@@ -431,6 +436,7 @@ class MainActivity : Activity() {
             layout.addView(btnClearCache)
             layout.addView(btnClearHistory)
             layout.addView(tvStatus)
+            layout.addView(chipScroll)
             layout.addView(resultsLayout)
             scrollView.addView(layout)
 
@@ -484,19 +490,19 @@ class MainActivity : Activity() {
             btnLoginWeb.setOnClickListener { openLoginWebView() }
 
             btnOverlay.setOnClickListener {
-                saveInputs(settingsPrefs)
+                saveInputs(prefs)
                 openFloatingOverlay()
             }
 
             btnFindJoin.setOnClickListener {
-                val (placeId, cookie, modeIndex, maxPages) = saveInputs(settingsPrefs)
-                startServerSearch(placeId, cookie, modeIndex, maxPages, cbAutoJoin.isChecked)
+                val (placeId, cookie, maxPages, maxPing) = saveInputs(prefs)
+                startServerSearch(placeId, cookie, maxPages, maxPing, cbAutoJoin.isChecked)
             }
 
             btnStopScan.setOnClickListener {
                 stopScanRequested = true
                 btnStopScan.isEnabled = false
-                updateStatus("สั่งหยุดโหลดแล้ว (กดเข้าห้องด้านล่างได้เลย)")
+                updateStatus("สั่งหยุดโหลดแล้ว (เลือกกลุ่มคนหรือกดเข้าห้องด้านล่างได้เลย)")
             }
 
             btnCopyJob.setOnClickListener {
@@ -509,6 +515,9 @@ class MainActivity : Activity() {
 
             btnClearCache.setOnClickListener {
                 getSharedPreferences(ServerHelper.PREF_CACHE, Context.MODE_PRIVATE).edit().clear().apply()
+                currentServers = emptyList()
+                selectedPlayerFilter = null
+                chipScroll.visibility = View.GONE
                 resultsLayout.removeAllViews()
                 updateStatus("ล้างรายชื่อที่จำไว้แล้ว กดค้นหาใหม่เพื่อโหลดสด")
             }
@@ -528,24 +537,25 @@ class MainActivity : Activity() {
     private data class SavedInputs(
         val placeId: String,
         val cookie: String,
-        val sortModeIndex: Int,
-        val maxPages: Int
+        val maxPages: Int,
+        val maxPing: Int
     )
 
     private fun saveInputs(prefs: SharedPreferences): SavedInputs {
         val placeId = etPlaceId.text.toString().trim().ifEmpty { ServerHelper.DEFAULT_PLACE_ID }
         val cookie = etCookie.text.toString().trim()
-        val sortModeIndex = spinnerSortMode.selectedItemPosition.coerceIn(0, ServerHelper.SORT_MODES.lastIndex)
         val maxPages = (spinnerMaxPages.selectedItemPosition + 1).coerceIn(1, 7)
+        val maxPing = (etMaxPing.text.toString().trim().toIntOrNull() ?: ServerHelper.DEFAULT_MAX_PING).coerceAtLeast(1)
 
+        etMaxPing.setText(maxPing.toString())
         prefs.edit()
             .putString("place_id", placeId)
             .putString("cookie", cookie)
-            .putInt("sort_mode_index", sortModeIndex)
             .putInt("max_pages", maxPages)
+            .putInt("max_ping", maxPing)
             .apply()
 
-        return SavedInputs(placeId, cookie, sortModeIndex, maxPages)
+        return SavedInputs(placeId, cookie, maxPages, maxPing)
     }
 
     private fun openFloatingOverlay() {
@@ -573,9 +583,7 @@ class MainActivity : Activity() {
         val cm = CookieManager.getInstance()
         cm.removeAllCookies {
             cm.flush()
-            runOnUiThread {
-                webView.loadUrl("https://www.roblox.com/login")
-            }
+            runOnUiThread { webView.loadUrl("https://www.roblox.com/login") }
         }
     }
 
@@ -618,11 +626,7 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         if (::webViewContainer.isInitialized && webViewContainer.visibility == View.VISIBLE) {
-            if (webView.canGoBack()) {
-                webView.goBack()
-            } else {
-                closeLoginWebView()
-            }
+            if (webView.canGoBack()) webView.goBack() else closeLoginWebView()
             return
         }
         super.onBackPressed()
@@ -631,29 +635,32 @@ class MainActivity : Activity() {
     private fun startServerSearch(
         placeId: String,
         cookie: String,
-        sortModeIndex: Int,
         maxPages: Int,
+        maxPing: Int,
         autoJoinFirst: Boolean
     ) {
-        val cfg = ServerHelper.getSortConfig(sortModeIndex)
+        activePlaceId = placeId
         stopScanRequested = false
+        selectedPlayerFilter = null
+        currentServers = emptyList()
         btnFindJoin.isEnabled = false
         btnStopScan.isEnabled = true
-        runOnUiThread { resultsLayout.removeAllViews() }
-        updateStatus("กำลังเริ่มค้นหา (${cfg.apiSortOrder} | สูงสุด $maxPages หน้า)...")
+
+        runOnUiThread {
+            chipScroll.visibility = View.GONE
+            resultsLayout.removeAllViews()
+        }
+        updateStatus("กำลังเริ่มค้นหา (Ping <= $maxPing ms | สูงสุด $maxPages หน้า)...")
 
         thread {
             try {
-                val cachedList = ServerHelper.loadValidCache(this, placeId, sortModeIndex, maxPages)
+                val cachedList = ServerHelper.loadValidCache(this, placeId, maxPages, maxPing)
                 if (cachedList.isNotEmpty()) {
-                    val remaining = ServerHelper.filterAvailableServers(this, cachedList, cfg.rankMode)
+                    val remaining = ServerHelper.filterAvailable(this, cachedList, maxPing)
                     if (remaining.isNotEmpty()) {
-                        updateStatus("แสดงจากข้อมูลที่จำไว้ (${remaining.size} ห้อง) — กดเข้าได้เลย")
-                        runOnUiThread {
-                            for (s in remaining) {
-                                addServerReportRow("แคช", s, placeId)
-                            }
-                        }
+                        currentServers = remaining
+                        updateStatus("แสดงจากข้อมูลที่จำไว้ (${remaining.size} ห้อง | Ping <= $maxPing ms)")
+                        runOnUiThread { renderMainResults() }
                         if (autoJoinFirst) {
                             finishAndJoin(placeId, remaining.first(), "เข้าห้องแรกทันที")
                         }
@@ -663,15 +670,15 @@ class MainActivity : Activity() {
 
                 val recentIds = ServerHelper.getActiveHistoryIds(this)
                 val seenIds = mutableSetOf<String>()
-                val selectedFromPages = mutableListOf<RobloxServer>()
+                val collected = mutableListOf<RobloxServer>()
 
                 var cursor: String? = null
                 var page = 1
                 var retry429 = 0
 
                 while (page <= maxPages && !stopScanRequested) {
-                    updateStatus("กำลังโหลดหน้าที่ $page / $maxPages ... (พบแล้ว ${selectedFromPages.size} ห้อง)")
-                    val res = ServerHelper.httpGet(ServerHelper.buildUrl(placeId, cfg.apiSortOrder, cursor), cookie)
+                    updateStatus("กำลังโหลดหน้าที่ $page / $maxPages ... (ผ่านเกณฑ์แล้ว ${collected.size} ห้อง)")
+                    val res = ServerHelper.httpGet(ServerHelper.buildAscUrl(placeId, cursor), cookie)
 
                     if (stopScanRequested) break
 
@@ -686,8 +693,8 @@ class MainActivity : Activity() {
                             sleepInterruptible(waitSec * 1000L)
                             continue
                         } else {
-                            if (selectedFromPages.isNotEmpty()) {
-                                updateStatus("ติด 429 ที่หน้า $page — เลือกเข้าจาก ${selectedFromPages.size} ห้องด้านล่างได้เลย")
+                            if (collected.isNotEmpty()) {
+                                updateStatus("ติด 429 ที่หน้า $page — แสดงห้องที่โหลดได้แล้ว ${collected.size} ห้อง")
                                 break
                             }
                             throw Exception(
@@ -703,32 +710,37 @@ class MainActivity : Activity() {
                     retry429 = 0
                     val json = JSONObject(res.body)
                     val pageServers = ServerHelper.parseRobloxPage(json)
-                    val top2 = ServerHelper.pickTop2FromPage(pageServers, recentIds, seenIds, cfg.rankMode)
 
-                    if (top2.isNotEmpty()) {
-                        val currentPage = page
-                        for (s in top2) {
+                    for (s in pageServers) {
+                        if (s.playing < s.maxPlayers &&
+                            s.ping <= maxPing &&
+                            !recentIds.contains(s.id) &&
+                            !seenIds.contains(s.id)
+                        ) {
                             seenIds.add(s.id)
-                            selectedFromPages.add(s)
-                            runOnUiThread {
-                                addServerReportRow("หน้า $currentPage", s, placeId)
-                            }
+                            collected.add(s)
                         }
-                        ServerHelper.saveCache(this, placeId, sortModeIndex, maxPages, selectedFromPages)
+                    }
 
-                        val bestInPage = top2.first()
+                    val sortedNow = ServerHelper.sortGroupedServers(collected)
+                    currentServers = sortedNow
+
+                    if (sortedNow.isNotEmpty()) {
+                        ServerHelper.saveCache(this, placeId, maxPages, maxPing, sortedNow)
+                        runOnUiThread { renderMainResults() }
+
+                        val bestNow = sortedNow.first()
                         if (autoJoinFirst) {
                             stopScanRequested = true
-                            finishAndJoin(placeId, bestInPage, "เจอห้องที่หน้า $currentPage — เข้าทันที!")
+                            finishAndJoin(placeId, bestNow, "เจอห้องที่หน้า $page — เข้าทันที!")
                             return@thread
                         }
-
                         updateStatus(
-                            "หน้า $page เจอแล้ว! คน ${bestInPage.playing}/${bestInPage.maxPlayers} | Ping ${bestInPage.ping} ms\n" +
-                            "กด 'เข้าห้องนี้' ได้เลยไม่ต้องรอจบ (รวม ${selectedFromPages.size} ห้อง)"
+                            "หน้า $page เสร็จ! พบ ${sortedNow.size} ห้อง (Ping <= $maxPing ms)\n" +
+                            "ดีสุด: ${bestNow.playing}/${bestNow.maxPlayers} คน | Ping ${bestNow.ping} ms | FPS ${ServerHelper.fmtFps(bestNow.fps)}"
                         )
                     } else {
-                        updateStatus("หน้า $page ไม่มีห้องว่างที่ไม่ซ้ำ กำลังดูหน้าถัดไป...")
+                        updateStatus("หน้า $page ยังไม่พบห้องที่ Ping <= $maxPing ms กำลังดูหน้าถัดไป...")
                     }
 
                     cursor = if (json.isNull("nextPageCursor")) null else json.optString("nextPageCursor")
@@ -738,22 +750,15 @@ class MainActivity : Activity() {
                     sleepInterruptible(1200L)
                 }
 
-                if (selectedFromPages.isEmpty() && !stopScanRequested) {
-                    throw Exception("ไม่พบห้องที่ว่างและไม่ซ้ำใน 5 นาทีเลย")
+                if (currentServers.isEmpty() && !stopScanRequested) {
+                    throw Exception("ไม่พบห้องที่ว่าง, ไม่ซ้ำใน 5 นาที และ Ping <= $maxPing ms เลย")
                 }
 
-                if (!stopScanRequested && selectedFromPages.isNotEmpty()) {
-                    val sortedBest = ServerHelper.filterAvailableServers(this, selectedFromPages, cfg.rankMode)
-                    runOnUiThread {
-                        resultsLayout.removeAllViews()
-                        for ((idx, s) in sortedBest.withIndex()) {
-                            addServerReportRow("อันดับ ${idx + 1}", s, placeId)
-                        }
-                    }
-                    val bestServer = sortedBest.firstOrNull()
+                if (!stopScanRequested && currentServers.isNotEmpty()) {
+                    val best = currentServers.first()
                     updateStatus(
-                        "โหลดครบ $maxPages หน้าแล้ว! รวม ${sortedBest.size} ห้อง\n" +
-                        if (bestServer != null) "อันดับ 1: คน ${bestServer.playing}/${bestServer.maxPlayers} | Ping ${bestServer.ping} ms" else ""
+                        "โหลดครบ $maxPages หน้าแล้ว! รวม ${currentServers.size} ห้อง (Ping <= $maxPing ms)\n" +
+                        "อันดับ 1: ${best.playing}/${best.maxPlayers} คน | Ping ${best.ping} ms | FPS ${ServerHelper.fmtFps(best.fps)}"
                     )
                 }
 
@@ -770,22 +775,89 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addServerReportRow(label: String, server: RobloxServer, placeId: String) {
+    private fun renderMainResults() {
+        val grouped = currentServers.groupBy { it.playing }.toSortedMap()
+
+        if (grouped.isEmpty()) {
+            chipScroll.visibility = View.GONE
+            resultsLayout.removeAllViews()
+            return
+        }
+
+        if (selectedPlayerFilter != null && !grouped.containsKey(selectedPlayerFilter)) {
+            selectedPlayerFilter = null
+        }
+
+        chipLayout.removeAllViews()
+        chipScroll.visibility = View.VISIBLE
+
+        fun addChip(label: String, filterValue: Int?) {
+            val isSelected = (selectedPlayerFilter == filterValue)
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                background = ServerHelper.makePill(if (isSelected) "#1976D2" else "#383838", 20f)
+                setPadding(24, 12, 24, 12)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                lp.setMargins(0, 0, 12, 0)
+                layoutParams = lp
+                setOnClickListener {
+                    selectedPlayerFilter = filterValue
+                    renderMainResults()
+                }
+            }
+            chipLayout.addView(chip)
+        }
+
+        addChip("ทั้งหมด (${currentServers.size})", null)
+        for ((playerCount, list) in grouped) {
+            addChip("$playerCount คน (${list.size})", playerCount)
+        }
+
+        resultsLayout.removeAllViews()
+        val groupsToShow = if (selectedPlayerFilter != null) {
+            mapOf(selectedPlayerFilter!! to (grouped[selectedPlayerFilter!!] ?: emptyList()))
+        } else {
+            grouped
+        }
+
+        for ((playerCount, serversInGroup) in groupsToShow) {
+            if (serversInGroup.isEmpty()) continue
+
+            val header = TextView(this).apply {
+                text = "── กลุ่ม $playerCount คน (${serversInGroup.size} ห้อง | Ping น้อยสุด, เท่ากันเอา FPS ต่ำ) ──"
+                textSize = 12f
+                setTextColor(Color.parseColor("#90CAF9"))
+                setPadding(4, 14, 4, 8)
+            }
+            resultsLayout.addView(header)
+
+            for (s in serversInGroup) {
+                addServerRow(s, activePlaceId)
+            }
+        }
+    }
+
+    private fun addServerRow(server: RobloxServer, placeId: String) {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#242424"))
-            setPadding(24, 20, 24, 20)
+            setPadding(24, 16, 24, 16)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(0, 0, 0, 16)
+            lp.setMargins(0, 0, 0, 10)
             layoutParams = lp
         }
 
         val infoText = TextView(this).apply {
-            text = "[$label] คน: ${server.playing}/${server.maxPlayers} | Ping: ${server.ping} ms\nID: ${server.id.take(8)}..."
-            textSize = 14f
+            text = "คน: ${server.playing}/${server.maxPlayers} | Ping: ${server.ping} ms | FPS: ${ServerHelper.fmtFps(server.fps)}\nID: ${server.id.take(8)}..."
+            textSize = 13f
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -794,7 +866,11 @@ class MainActivity : Activity() {
             text = "เข้าห้องนี้"
             setOnClickListener {
                 stopScanRequested = true
-                finishAndJoin(placeId, server, "เลือกเข้าห้อง ($label)")
+                finishAndJoin(
+                    placeId,
+                    server,
+                    "เลือกเข้าห้อง (${server.playing} คน | ${server.ping} ms | FPS ${ServerHelper.fmtFps(server.fps)})"
+                )
             }
         }
 
@@ -816,16 +892,20 @@ class MainActivity : Activity() {
         ServerHelper.markServerJoined(this, bestServer.id)
         lastJobId = bestServer.id
 
+        val maxPing = etMaxPing.text.toString().trim().toIntOrNull() ?: ServerHelper.DEFAULT_MAX_PING
+        currentServers = ServerHelper.filterAvailable(this, currentServers, maxPing)
+
         updateStatus(
             "$note\n" +
             "Job ID: ${bestServer.id}\n" +
-            "คน: ${bestServer.playing}/${bestServer.maxPlayers} | Ping: ${bestServer.ping} ms\n" +
+            "คน: ${bestServer.playing}/${bestServer.maxPlayers} | Ping: ${bestServer.ping} ms | FPS: ${ServerHelper.fmtFps(bestServer.fps)}\n" +
             "กำลังเปิด Roblox..."
         )
 
         runOnUiThread {
             btnCopyJob.isEnabled = true
             btnStopScan.isEnabled = false
+            renderMainResults()
             if (!ServerHelper.launchRoblox(this, placeId, bestServer.id)) {
                 Toast.makeText(this, "ไม่พบแอป Roblox ในเครื่อง", Toast.LENGTH_LONG).show()
             }
@@ -841,11 +921,15 @@ class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var overlayView: LinearLayout
+    private lateinit var chipScroll: HorizontalScrollView
+    private lateinit var chipLayout: LinearLayout
     private lateinit var tvMiniStatus: TextView
     private lateinit var btnScan: TextView
     private lateinit var btnMove: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var selectedPlayerCount: Int? = null
+
     @Volatile
     private var isScanning = false
     @Volatile
@@ -860,6 +944,7 @@ class OverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        refreshChipsFromCurrentCache()
         return START_NOT_STICKY
     }
 
@@ -893,13 +978,6 @@ class OverlayService : Service() {
         }
     }
 
-    private fun makePill(colorHex: String, radius: Float): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(Color.parseColor(colorHex))
-            cornerRadius = radius
-        }
-    }
-
     private fun setPillEnabled(tv: TextView, enabled: Boolean) {
         tv.isEnabled = enabled
         tv.alpha = if (enabled) 1f else 0.45f
@@ -927,10 +1005,9 @@ class OverlayService : Service() {
             y = 180
         }
 
-        // แถบจิ๋ว กึ่งโปร่งใส มุมมน ไม่บังหน้าจอ
         overlayView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = makePill("#BB141414", 28f)
+            background = ServerHelper.makePill("#CC141414", 26f)
             setPadding(16, 10, 16, 10)
         }
 
@@ -950,7 +1027,7 @@ class OverlayService : Service() {
             text = "สแกน"
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = makePill("#2E7D32", 18f)
+            background = ServerHelper.makePill("#2E7D32", 18f)
             setPadding(22, 8, 22, 8)
             setOnClickListener { scanInBackground(autoJoinFirst = false) }
         }
@@ -963,7 +1040,7 @@ class OverlayService : Service() {
             text = "ย้าย"
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = makePill("#1565C0", 18f)
+            background = ServerHelper.makePill("#1565C0", 18f)
             setPadding(24, 8, 24, 8)
             setOnClickListener { joinNextBest() }
         }
@@ -985,15 +1062,26 @@ class OverlayService : Service() {
         topRow.addView(btnMove)
         topRow.addView(btnClose)
 
+        chipLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        chipScroll = HorizontalScrollView(this).apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 8, 0, 2)
+            addView(chipLayout)
+        }
+
         tvMiniStatus = TextView(this).apply {
             text = "พร้อม"
             textSize = 11f
             setTextColor(Color.parseColor("#E0E0E0"))
             maxLines = 1
-            setPadding(6, 6, 6, 0)
+            setPadding(4, 6, 4, 0)
         }
 
         overlayView.addView(topRow)
+        overlayView.addView(chipScroll)
         overlayView.addView(tvMiniStatus)
 
         val dragListener = object : View.OnTouchListener {
@@ -1025,23 +1113,109 @@ class OverlayService : Service() {
         tvMiniStatus.setOnTouchListener(dragListener)
 
         windowManager.addView(overlayView, params)
+        refreshChipsFromCurrentCache()
+    }
+
+    private fun refreshChipsFromCurrentCache() {
+        val prefs = getSharedPreferences(ServerHelper.PREF_SETTINGS, Context.MODE_PRIVATE)
+        val placeId = prefs.getString("place_id", ServerHelper.DEFAULT_PLACE_ID) ?: ServerHelper.DEFAULT_PLACE_ID
+        val maxPages = prefs.getInt("max_pages", 7)
+        val maxPing = prefs.getInt("max_ping", ServerHelper.DEFAULT_MAX_PING)
+
+        val cached = ServerHelper.loadValidCache(this, placeId, maxPages, maxPing)
+        val available = ServerHelper.filterAvailable(this, cached, maxPing)
+        updateOverlayChips(available)
+    }
+
+    private fun updateOverlayChips(available: List<RobloxServer>) {
+        mainHandler.post {
+            val grouped = available.groupBy { it.playing }.toSortedMap()
+            if (grouped.isEmpty()) {
+                selectedPlayerCount = null
+                chipScroll.visibility = View.GONE
+                chipLayout.removeAllViews()
+                return@post
+            }
+
+            if (selectedPlayerCount != null && !grouped.containsKey(selectedPlayerCount)) {
+                selectedPlayerCount = null
+            }
+
+            chipLayout.removeAllViews()
+            chipScroll.visibility = View.VISIBLE
+
+            val totalGroups = grouped.size + 1
+            val maxW = (resources.displayMetrics.widthPixels * 0.72).toInt()
+            val lp = chipScroll.layoutParams
+            lp.width = if (totalGroups > 4) maxW else LinearLayout.LayoutParams.WRAP_CONTENT
+            chipScroll.layoutParams = lp
+
+            fun addMiniChip(textLabel: String, filterVal: Int?) {
+                val active = (selectedPlayerCount == filterVal)
+                val chip = TextView(this).apply {
+                    text = textLabel
+                    textSize = 11f
+                    setTextColor(Color.WHITE)
+                    background = ServerHelper.makePill(if (active) "#1976D2" else "#333333", 14f)
+                    setPadding(16, 6, 16, 6)
+                    val marginLp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    marginLp.setMargins(0, 0, 8, 0)
+                    layoutParams = marginLp
+                    setOnClickListener {
+                        selectedPlayerCount = filterVal
+                        refreshChipsFromCurrentCache()
+                        val filtered = if (filterVal == null) available else (grouped[filterVal] ?: emptyList())
+                        val next = filtered.firstOrNull()
+                        if (next != null) {
+                            updateMini("${next.playing}คน(${filtered.size}) | ${next.ping}ms ${ServerHelper.fmtFps(next.fps)}fps")
+                        }
+                    }
+                }
+                chipLayout.addView(chip)
+            }
+
+            addMiniChip("ทั้งหมด", null)
+            for ((playerCount, _) in grouped) {
+                addMiniChip("${playerCount}คน", playerCount)
+            }
+        }
     }
 
     private fun joinNextBest() {
         val prefs = getSharedPreferences(ServerHelper.PREF_SETTINGS, Context.MODE_PRIVATE)
         val placeId = prefs.getString("place_id", ServerHelper.DEFAULT_PLACE_ID) ?: ServerHelper.DEFAULT_PLACE_ID
-        val modeIndex = prefs.getInt("sort_mode_index", 0)
         val maxPages = prefs.getInt("max_pages", 7)
-        val cfg = ServerHelper.getSortConfig(modeIndex)
+        val maxPing = prefs.getInt("max_ping", ServerHelper.DEFAULT_MAX_PING)
 
-        val cached = ServerHelper.loadValidCache(this, placeId, modeIndex, maxPages)
-        val remaining = ServerHelper.filterAvailableServers(this, cached, cfg.rankMode)
+        val cached = ServerHelper.loadValidCache(this, placeId, maxPages, maxPing)
+        val availableAll = ServerHelper.filterAvailable(this, cached, maxPing)
+        val targetPool = if (selectedPlayerCount != null) {
+            val sub = availableAll.filter { it.playing == selectedPlayerCount }
+            if (sub.isNotEmpty()) sub else {
+                selectedPlayerCount = null
+                availableAll
+            }
+        } else {
+            availableAll
+        }
 
-        if (remaining.isNotEmpty()) {
+        if (targetPool.isNotEmpty()) {
             stopScanRequested = true
-            val best = remaining.first()
+            val best = targetPool.first()
             ServerHelper.markServerJoined(this, best.id)
-            updateMini("${best.playing}/${best.maxPlayers}คน ${best.ping}ms (เหลือ ${remaining.size - 1})")
+
+            val remainingAfter = ServerHelper.filterAvailable(this, cached, maxPing)
+            updateOverlayChips(remainingAfter)
+
+            val leftInGroup = if (selectedPlayerCount != null) {
+                remainingAfter.count { it.playing == selectedPlayerCount }
+            } else {
+                remainingAfter.size
+            }
+            updateMini("${best.playing}คน ${best.ping}ms ${ServerHelper.fmtFps(best.fps)}fps (เหลือ $leftInGroup)")
             ServerHelper.launchRoblox(this, placeId, best.id)
         } else if (!isScanning) {
             scanInBackground(autoJoinFirst = true)
@@ -1052,32 +1226,34 @@ class OverlayService : Service() {
         if (isScanning) return
         isScanning = true
         stopScanRequested = false
+        selectedPlayerCount = null
+
         mainHandler.post {
             setPillEnabled(btnScan, false)
             setPillEnabled(btnMove, false)
+            chipScroll.visibility = View.GONE
         }
 
         val prefs = getSharedPreferences(ServerHelper.PREF_SETTINGS, Context.MODE_PRIVATE)
         val placeId = prefs.getString("place_id", ServerHelper.DEFAULT_PLACE_ID) ?: ServerHelper.DEFAULT_PLACE_ID
         val cookie = prefs.getString("cookie", "") ?: ""
-        val modeIndex = prefs.getInt("sort_mode_index", 0)
         val maxPages = prefs.getInt("max_pages", 7)
-        val cfg = ServerHelper.getSortConfig(modeIndex)
+        val maxPing = prefs.getInt("max_ping", ServerHelper.DEFAULT_MAX_PING)
 
         thread {
             try {
                 val recentIds = ServerHelper.getActiveHistoryIds(this)
                 val seenIds = mutableSetOf<String>()
-                val selected = mutableListOf<RobloxServer>()
+                val collected = mutableListOf<RobloxServer>()
                 var cursor: String? = null
                 var page = 1
                 var retry429 = 0
 
                 while (page <= maxPages && !stopScanRequested) {
                     if (!stopScanRequested) {
-                        updateMini("สแกน $page/$maxPages (${selected.size} ห้อง)")
+                        updateMini("สแกน $page/$maxPages (${collected.size} ห้อง)")
                     }
-                    val res = ServerHelper.httpGet(ServerHelper.buildUrl(placeId, cfg.apiSortOrder, cursor), cookie)
+                    val res = ServerHelper.httpGet(ServerHelper.buildAscUrl(placeId, cursor), cookie)
 
                     if (stopScanRequested) break
 
@@ -1092,7 +1268,7 @@ class OverlayService : Service() {
                             sleepInterruptible(waitSec * 1000L)
                             continue
                         } else {
-                            if (selected.isNotEmpty()) break
+                            if (collected.isNotEmpty()) break
                             updateMini("ติด 429 รอสักครู่")
                             return@thread
                         }
@@ -1103,31 +1279,38 @@ class OverlayService : Service() {
 
                     retry429 = 0
                     val json = JSONObject(res.body)
-                    val top2 = ServerHelper.pickTop2FromPage(
-                        ServerHelper.parseRobloxPage(json),
-                        recentIds,
-                        seenIds,
-                        cfg.rankMode
-                    )
+                    val pageServers = ServerHelper.parseRobloxPage(json)
 
-                    if (top2.isNotEmpty()) {
-                        for (s in top2) {
+                    for (s in pageServers) {
+                        if (s.playing < s.maxPlayers &&
+                            s.ping <= maxPing &&
+                            !recentIds.contains(s.id) &&
+                            !seenIds.contains(s.id)
+                        ) {
                             seenIds.add(s.id)
-                            selected.add(s)
+                            collected.add(s)
                         }
-                        ServerHelper.saveCache(this, placeId, modeIndex, maxPages, selected)
+                    }
+
+                    val sortedNow = ServerHelper.sortGroupedServers(collected)
+                    if (sortedNow.isNotEmpty()) {
+                        ServerHelper.saveCache(this, placeId, maxPages, maxPing, sortedNow)
+                        updateOverlayChips(sortedNow)
 
                         if (autoJoinFirst) {
                             stopScanRequested = true
-                            val best = top2.first()
+                            val best = sortedNow.first()
                             ServerHelper.markServerJoined(this, best.id)
-                            updateMini("ย้าย: ${best.playing}/${best.maxPlayers}คน ${best.ping}ms")
-                            mainHandler.post { ServerHelper.launchRoblox(this, placeId, best.id) }
+                            updateMini("${best.playing}คน ${best.ping}ms ${ServerHelper.fmtFps(best.fps)}fps")
+                            mainHandler.post {
+                                refreshChipsFromCurrentCache()
+                                ServerHelper.launchRoblox(this, placeId, best.id)
+                            }
                             return@thread
                         } else if (!stopScanRequested) {
-                            val preview = ServerHelper.filterAvailableServers(this, selected, cfg.rankMode).first()
+                            val best = sortedNow.first()
                             mainHandler.post { setPillEnabled(btnMove, true) }
-                            updateMini("พร้อม ${selected.size} ห้อง (${preview.playing}/${preview.maxPlayers}คน ${preview.ping}ms)")
+                            updateMini("เจอ ${sortedNow.size} | ${best.playing}คน ${best.ping}ms ${ServerHelper.fmtFps(best.fps)}fps")
                         }
                     }
 
@@ -1137,13 +1320,13 @@ class OverlayService : Service() {
                     sleepInterruptible(1200L)
                 }
 
-                if (selected.isEmpty() && !stopScanRequested) {
-                    updateMini("ไม่พบห้องว่าง")
+                if (collected.isEmpty() && !stopScanRequested) {
+                    updateMini("ไม่พบห้อง Ping <= ${maxPing}ms")
                 } else if (!stopScanRequested) {
-                    val sorted = ServerHelper.filterAvailableServers(this, selected, cfg.rankMode)
-                    val best = sorted.firstOrNull()
+                    val finalSorted = ServerHelper.filterAvailable(this, collected, maxPing)
+                    val best = finalSorted.firstOrNull()
                     if (best != null) {
-                        updateMini("ครบ ${sorted.size} ห้อง: ${best.playing}/${best.maxPlayers}คน ${best.ping}ms")
+                        updateMini("ครบ ${finalSorted.size} | ${best.playing}คน ${best.ping}ms ${ServerHelper.fmtFps(best.fps)}fps")
                     }
                 }
             } catch (e: Exception) {
