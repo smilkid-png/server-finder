@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
@@ -52,14 +53,19 @@ class MainActivity : Activity() {
     private lateinit var etPlaceId: EditText
     private lateinit var etCookie: EditText
     private lateinit var spinnerSort: Spinner
+    private lateinit var cbAutoJoin: CheckBox
     private lateinit var btnLoginWeb: Button
     private lateinit var btnFindJoin: Button
+    private lateinit var btnStopScan: Button
     private lateinit var btnCopyJob: Button
     private lateinit var btnClearCache: Button
     private lateinit var btnClearHistory: Button
     private lateinit var tvStatus: TextView
+    private lateinit var resultsLayout: LinearLayout
 
     private var lastJobId: String = ""
+    @Volatile
+    private var stopScanRequested = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +74,6 @@ class MainActivity : Activity() {
             val settingsPrefs = getSharedPreferences(PREF_SETTINGS, Context.MODE_PRIVATE)
             val rootFrame = FrameLayout(this)
 
-            // --- หน้าหลัก ---
             scrollView = ScrollView(this)
             val layout = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -76,7 +81,7 @@ class MainActivity : Activity() {
             }
 
             val tvTitle = TextView(this).apply {
-                text = "Egg Server Finder (601-700)"
+                text = "Egg Server Finder (รายงานสด)"
                 textSize = 20f
                 setPadding(0, 0, 0, 24)
             }
@@ -100,13 +105,34 @@ class MainActivity : Activity() {
                 adapter = ArrayAdapter(
                     this@MainActivity,
                     android.R.layout.simple_spinner_dropdown_item,
-                    listOf("Desc (มากไปน้อย - 601-700 คนจะน้อย)", "Asc (น้อยไปมาก)")
+                    listOf(
+                        "Desc (มากไปน้อย - หน้าหลังๆ คนจะน้อย)",
+                        "Asc (น้อยไปมาก - หน้าแรกๆ คนจะน้อย)"
+                    )
                 )
             }
 
-            btnFindJoin = Button(this).apply {
-                text = "ค้นหาและเข้าเซิร์ฟเวอร์ (601-700)"
+            cbAutoJoin = CheckBox(this).apply {
+                text = "เข้าห้องที่ดีที่สุดอัตโนมัติหลังโหลดครบ"
+                isChecked = false
             }
+
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            btnFindJoin = Button(this).apply {
+                text = "ค้นหา (รายงานทีละหน้า)"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            btnStopScan = Button(this).apply {
+                text = "หยุดโหลด"
+                isEnabled = false
+            }
+
+            actionRow.addView(btnFindJoin)
+            actionRow.addView(btnStopScan)
 
             btnCopyJob = Button(this).apply {
                 text = "คัดลอก Job ID ล่าสุด"
@@ -124,7 +150,11 @@ class MainActivity : Activity() {
             tvStatus = TextView(this).apply {
                 text = "พร้อมทำงาน..."
                 textSize = 15f
-                setPadding(0, 32, 0, 0)
+                setPadding(0, 24, 0, 16)
+            }
+
+            resultsLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
             }
 
             layout.addView(tvTitle)
@@ -132,11 +162,13 @@ class MainActivity : Activity() {
             layout.addView(etCookie)
             layout.addView(btnLoginWeb)
             layout.addView(spinnerSort)
-            layout.addView(btnFindJoin)
+            layout.addView(cbAutoJoin)
+            layout.addView(actionRow)
             layout.addView(btnCopyJob)
             layout.addView(btnClearCache)
             layout.addView(btnClearHistory)
             layout.addView(tvStatus)
+            layout.addView(resultsLayout)
             scrollView.addView(layout)
 
             // --- หน้าต่าง WebView สำหรับล็อกอินดึง Cookie ---
@@ -187,22 +219,26 @@ class MainActivity : Activity() {
             rootFrame.addView(webViewContainer)
             setContentView(rootFrame)
 
-            // --- Events ---
-            btnLoginWeb.setOnClickListener {
-                openLoginWebView()
-            }
+            btnLoginWeb.setOnClickListener { openLoginWebView() }
 
             btnFindJoin.setOnClickListener {
                 val placeId = etPlaceId.text.toString().trim().ifEmpty { DEFAULT_PLACE_ID }
                 val cookie = etCookie.text.toString().trim()
                 val sortOrder = if (spinnerSort.selectedItemPosition == 0) "Desc" else "Asc"
+                val autoJoin = cbAutoJoin.isChecked
 
                 settingsPrefs.edit()
                     .putString("place_id", placeId)
                     .putString("cookie", cookie)
                     .apply()
 
-                startServerSearch(placeId, cookie, sortOrder)
+                startServerSearch(placeId, cookie, sortOrder, autoJoin)
+            }
+
+            btnStopScan.setOnClickListener {
+                stopScanRequested = true
+                btnStopScan.isEnabled = false
+                updateStatus("สั่งหยุดโหลดแล้ว (ยังเลือกเข้าห้องที่รายงานไว้ด้านล่างได้)")
             }
 
             btnCopyJob.setOnClickListener {
@@ -215,7 +251,8 @@ class MainActivity : Activity() {
 
             btnClearCache.setOnClickListener {
                 getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE).edit().clear().apply()
-                updateStatus("ล้างรายชื่อที่จำไว้แล้ว กดค้นหาใหม่เพื่อสแกนหน้า 1-7")
+                resultsLayout.removeAllViews()
+                updateStatus("ล้างรายชื่อที่จำไว้แล้ว กดค้นหาใหม่เพื่อโหลดสด")
             }
 
             btnClearHistory.setOnClickListener {
@@ -271,7 +308,7 @@ class MainActivity : Activity() {
                 .putString("cookie", foundCookie)
                 .apply()
             closeLoginWebView()
-            updateStatus("ดึง Cookie จากการล็อกอินสำเร็จแล้ว! กดค้นหาเซิร์ฟเวอร์ได้เลย")
+            updateStatus("ดึง Cookie สำเร็จแล้ว! กดค้นหาได้เลย")
             Toast.makeText(this, "บันทึก Cookie สำเร็จ!", Toast.LENGTH_SHORT).show()
         } else if (showFailToast) {
             Toast.makeText(this, "ยังไม่พบ Cookie (กรุณาล็อกอินให้เสร็จก่อน)", Toast.LENGTH_SHORT).show()
@@ -291,9 +328,17 @@ class MainActivity : Activity() {
         super.onBackPressed()
     }
 
-    private fun startServerSearch(placeId: String, cookie: String, sortOrder: String) {
+    private fun startServerSearch(
+        placeId: String,
+        cookie: String,
+        sortOrder: String,
+        autoJoin: Boolean
+    ) {
+        stopScanRequested = false
         btnFindJoin.isEnabled = false
-        updateStatus("กำลังตรวจสอบข้อมูลเซิร์ฟเวอร์ ($sortOrder)...")
+        btnStopScan.isEnabled = true
+        runOnUiThread { resultsLayout.removeAllViews() }
+        updateStatus("กำลังเริ่มค้นหา ($sortOrder)...")
 
         thread {
             try {
@@ -303,60 +348,57 @@ class MainActivity : Activity() {
                 val cachedSort = cachePrefs.getString("sort_order", "") ?: ""
                 val cachedTime = cachePrefs.getLong("cache_time", 0L)
                 val cachedJson = cachePrefs.getString("servers_json", "") ?: ""
-                val savedPage6Cursor = cachePrefs.getString("page6_cursor", "") ?: ""
 
+                // ถ้ามีรายชื่อที่โหลดไว้ไม่เกิน 3 นาที แสดงรายงานทันที
                 if (cachedPlace == placeId && cachedSort == sortOrder &&
                     now - cachedTime < CACHE_VALID_MS && cachedJson.isNotEmpty()
                 ) {
                     val cachedList = parseServerJson(cachedJson)
-                    val picked = pickBestServer(cachedList)
-                    if (picked != null) {
-                        finishAndJoin(placeId, picked, "ใช้รายชื่อที่จำไว้ (ไม่เสียโควตา API)")
+                    val remaining = filterAvailableServers(cachedList)
+                    if (remaining.isNotEmpty()) {
+                        updateStatus("แสดงจากข้อมูลที่จำไว้ (${remaining.size} ห้อง) — ไม่เสียโควตา 429")
+                        runOnUiThread {
+                            for (s in remaining) {
+                                addServerReportRow("แคช", s, placeId)
+                            }
+                        }
+                        if (autoJoin) {
+                            finishAndJoin(placeId, remaining.first(), "เข้าห้องที่ดีที่สุดจากแคชอัตโนมัติ")
+                        }
                         return@thread
                     }
                 }
 
-                if (cachedPlace == placeId && cachedSort == sortOrder && savedPage6Cursor.isNotEmpty()) {
-                    updateStatus("กำลังกระโดดไปหน้า 7 ด้วยโทเค็นที่จำไว้ (1 ครั้ง)...")
-                    val res7 = httpGet(buildUrl(placeId, sortOrder, savedPage6Cursor), cookie)
-                    if (res7.code == 200) {
-                        val page7Servers = parseRobloxPage(JSONObject(res7.body))
-                        if (page7Servers.isNotEmpty()) {
-                            saveCache(cachePrefs, placeId, sortOrder, page7Servers, savedPage6Cursor)
-                            val picked = pickBestServer(page7Servers)
-                            if (picked != null) {
-                                finishAndJoin(placeId, picked, "กระโดดไปหน้า 7 สำเร็จ (ยิงแค่ 1 ครั้ง)")
-                                return@thread
-                            }
-                        }
-                    }
-                    cachePrefs.edit().remove("page6_cursor").apply()
-                }
+                val recentIds = getActiveHistoryIds()
+                val seenIds = mutableSetOf<String>()
+                val selectedFromPages = mutableListOf<RobloxServer>()
 
-                val allServers = mutableListOf<RobloxServer>()
                 var cursor: String? = null
-                var page6Cursor = ""
                 var page = 1
                 var retry429 = 0
 
-                while (page <= 7) {
-                    updateStatus("กำลังโหลดหน้าที่ $page / 7 ...")
+                while (page <= 7 && !stopScanRequested) {
+                    updateStatus("กำลังโหลดหน้าที่ $page / 7 ... (พบแล้ว ${selectedFromPages.size} ห้อง)")
                     val res = httpGet(buildUrl(placeId, sortOrder, cursor), cookie)
 
                     if (res.code == 401) {
                         throw Exception("ต้องใส่ Cookie (.ROBLOSECURITY) กรุณากดปุ่ม 'ล็อกอิน Roblox' ด้านบน")
                     } else if (res.code == 429) {
-                        if (retry429 < 3) {
+                        if (retry429 < 3 && !stopScanRequested) {
                             retry429++
                             val backoffSec = (5L * retry429)
                             val waitSec = maxOf(res.retryAfterSec, backoffSec)
-                            updateStatus("ติด Rate Limit (429) กำลังรอ $waitSec วินาที (ครั้งที่ $retry429/3)...")
-                            Thread.sleep(waitSec * 1000L)
+                            updateStatus("ติด Rate Limit (429) รอ $waitSec วิ (ครั้งที่ $retry429/3)...")
+                            sleepInterruptible(waitSec * 1000L)
                             continue
                         } else {
+                            if (selectedFromPages.isNotEmpty()) {
+                                updateStatus("ติด 429 ที่หน้า $page — แสดงห้องที่โหลดได้แล้ว ${selectedFromPages.size} ห้อง")
+                                break
+                            }
                             throw Exception(
                                 "ติด Rate Limit (429) ต่อเนื่อง\n" +
-                                "• แนะนำกดปุ่ม 'ล็อกอิน Roblox' เพื่อใช้บัญชีรองเพิ่มโควตา\n" +
+                                "• กดปุ่ม 'ล็อกอิน Roblox' เพื่อใช้บัญชีรองเพิ่มโควตา\n" +
                                 "• หรือรอสัก 30-60 วินาทีแล้วลองใหม่"
                             )
                         }
@@ -366,44 +408,117 @@ class MainActivity : Activity() {
 
                     retry429 = 0
                     val json = JSONObject(res.body)
-                    allServers.addAll(parseRobloxPage(json))
+                    val pageServers = parseRobloxPage(json)
+
+                    val top2 = pageServers
+                        .filter {
+                            it.playing < it.maxPlayers &&
+                            !recentIds.contains(it.id) &&
+                            !seenIds.contains(it.id)
+                        }
+                        .sortedWith(compareBy<RobloxServer> { it.playing }.thenBy { it.ping })
+                        .take(2)
+
+                    if (top2.isNotEmpty()) {
+                        val currentPage = page
+                        for (s in top2) {
+                            seenIds.add(s.id)
+                            selectedFromPages.add(s)
+                            // รายงานทันทีทีละห้องบนหน้าจอ ไม่ต้องรอโหลดครบทุกหน้า
+                            runOnUiThread {
+                                addServerReportRow("หน้า $currentPage", s, placeId)
+                            }
+                        }
+                        val bestSoFar = top2.first()
+                        updateStatus(
+                            "หน้า $page โหลดเสร็จ! ล่าสุด: คน ${bestSoFar.playing}/${bestSoFar.maxPlayers} | Ping ${bestSoFar.ping} ms\n" +
+                            "รวมรายงานแล้ว ${selectedFromPages.size} ห้อง"
+                        )
+                    } else {
+                        updateStatus("หน้า $page ไม่มีห้องว่างที่ไม่ซ้ำ กำลังดูหน้าถัดไป...")
+                    }
 
                     cursor = if (json.isNull("nextPageCursor")) null else json.optString("nextPageCursor")
-                    if (page == 6 && !cursor.isNullOrEmpty()) {
-                        page6Cursor = cursor
-                    }
-                    if (cursor.isNullOrEmpty()) break
+                    if (cursor.isNullOrEmpty() || stopScanRequested) break
 
                     page++
-                    Thread.sleep(1200)
+                    sleepInterruptible(1200L)
                 }
 
-                if (allServers.isEmpty()) {
-                    throw Exception("ไม่พบเซิร์ฟเวอร์สาธารณะเลย")
+                if (selectedFromPages.isEmpty()) {
+                    throw Exception("ไม่พบห้องที่ว่างและไม่ซ้ำใน 5 นาทีเลย")
                 }
 
-                val targetRange = if (allServers.size > 600) {
-                    allServers.subList(600, minOf(700, allServers.size))
-                } else {
-                    allServers.takeLast(100)
+                saveCache(cachePrefs, placeId, sortOrder, selectedFromPages)
+
+                val sortedBest = filterAvailableServers(selectedFromPages)
+                val bestServer = sortedBest.firstOrNull()
+
+                if (!stopScanRequested) {
+                    updateStatus(
+                        "โหลดเสร็จแล้ว! รายงานทั้งหมด ${selectedFromPages.size} ห้อง\n" +
+                        if (bestServer != null) "ดีที่สุด: คน ${bestServer.playing}/${bestServer.maxPlayers} | Ping ${bestServer.ping} ms" else ""
+                    )
                 }
 
-                saveCache(cachePrefs, placeId, sortOrder, targetRange, page6Cursor)
-
-                val bestServer = pickBestServer(targetRange)
-                    ?: throw Exception("ไม่พบห้องที่ว่างและไม่ซ้ำใน 5 นาที (จาก ${targetRange.size} ห้อง)")
-
-                finishAndJoin(placeId, bestServer, "สแกนหน้า 1-7 สำเร็จ")
+                if (autoJoin && !stopScanRequested && bestServer != null) {
+                    finishAndJoin(placeId, bestServer, "เข้าห้องที่ดีที่สุดอัตโนมัติ")
+                }
 
             } catch (e: Exception) {
                 updateStatus("เกิดข้อผิดพลาด:\n${e.message}")
             } finally {
-                runOnUiThread { btnFindJoin.isEnabled = true }
+                runOnUiThread {
+                    btnFindJoin.isEnabled = true
+                    btnStopScan.isEnabled = false
+                }
             }
         }
     }
 
-    private fun pickBestServer(servers: List<RobloxServer>): RobloxServer? {
+    private fun addServerReportRow(label: String, server: RobloxServer, placeId: String) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#242424"))
+            setPadding(24, 20, 24, 20)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 16)
+            layoutParams = lp
+        }
+
+        val infoText = TextView(this).apply {
+            text = "[$label] คน: ${server.playing}/${server.maxPlayers} | Ping: ${server.ping} ms\nID: ${server.id.take(8)}..."
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val joinBtn = Button(this).apply {
+            text = "เข้าห้องนี้"
+            setOnClickListener {
+                stopScanRequested = true
+                finishAndJoin(placeId, server, "เลือกเข้าห้อง ($label)")
+            }
+        }
+
+        card.addView(infoText)
+        card.addView(joinBtn)
+        resultsLayout.addView(card)
+    }
+
+    private fun sleepInterruptible(totalMs: Long) {
+        var elapsed = 0L
+        while (elapsed < totalMs && !stopScanRequested) {
+            val step = minOf(300L, totalMs - elapsed)
+            Thread.sleep(step)
+            elapsed += step
+        }
+    }
+
+    private fun getActiveHistoryIds(): Set<String> {
         val historyPrefs = getSharedPreferences(PREF_HISTORY, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val editor = historyPrefs.edit()
@@ -418,11 +533,14 @@ class MainActivity : Activity() {
             }
         }
         editor.apply()
+        return recentIds
+    }
 
+    private fun filterAvailableServers(servers: List<RobloxServer>): List<RobloxServer> {
+        val recentIds = getActiveHistoryIds()
         return servers
             .filter { it.playing < it.maxPlayers && !recentIds.contains(it.id) }
             .sortedWith(compareBy<RobloxServer> { it.playing }.thenBy { it.ping })
-            .firstOrNull()
     }
 
     private fun finishAndJoin(placeId: String, bestServer: RobloxServer, note: String) {
@@ -433,13 +551,13 @@ class MainActivity : Activity() {
         updateStatus(
             "$note\n" +
             "Job ID: ${bestServer.id}\n" +
-            "คน: ${bestServer.playing}/${bestServer.maxPlayers}\n" +
-            "Ping: ${bestServer.ping} ms\n" +
+            "คน: ${bestServer.playing}/${bestServer.maxPlayers} | Ping: ${bestServer.ping} ms\n" +
             "กำลังเปิด Roblox..."
         )
 
         runOnUiThread {
             btnCopyJob.isEnabled = true
+            btnStopScan.isEnabled = false
             val deepLink = "roblox://experiences/start?placeId=$placeId&gameInstanceId=${bestServer.id}"
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)))
@@ -482,8 +600,7 @@ class MainActivity : Activity() {
         prefs: android.content.SharedPreferences,
         placeId: String,
         sortOrder: String,
-        servers: List<RobloxServer>,
-        page6Cursor: String
+        servers: List<RobloxServer>
     ) {
         val arr = JSONArray()
         for (s in servers) {
@@ -499,7 +616,6 @@ class MainActivity : Activity() {
             .putString("sort_order", sortOrder)
             .putLong("cache_time", System.currentTimeMillis())
             .putString("servers_json", arr.toString())
-            .putString("page6_cursor", page6Cursor)
             .apply()
     }
 
