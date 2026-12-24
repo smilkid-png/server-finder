@@ -1,653 +1,623 @@
-package com.example.eggserverfinder
+private data class KeywordRule(
+    val word: String,
+    val important: Boolean
+)
 
-import android.app.Activity
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
-import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
-import android.text.InputType
-import android.view.Gravity
-import android.view.View
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Spinner
-import android.widget.TextView
-import android.widget.Toast
-import org.json.JSONArray
-import org.json.JSONObject
+private lateinit var edtPlaceId: EditText
+private lateinit var edtCookie: EditText
+private lateinit var edtMaxPing: EditText
+private lateinit var spnPages: Spinner
+private lateinit var spnSort: Spinner
 
-class MainActivity : Activity() {
+private lateinit var txtPermStatus: TextView
+private lateinit var btnPermOverlay: Button
+private lateinit var btnPermBattery: Button
 
-    private data class KeywordRule(
-        val word: String,
-        val important: Boolean
+private lateinit var discordSection: LinearLayout
+private lateinit var chkDiscordEnabled: CheckBox
+private lateinit var chkDiscordAutoOpen: CheckBox
+private lateinit var txtDiscordPerm: TextView
+private lateinit var btnNotifAccess: Button
+private lateinit var edtNewKeyword: EditText
+private lateinit var keywordListContainer: LinearLayout
+private lateinit var txtDiscordLogs: TextView
+
+private val keywordRules = mutableListOf<KeywordRule>()
+
+private val sortValues = arrayOf("players_asc", "ping_asc", "players_desc", "default")
+private val sortLabels = arrayOf(
+    "ผู้เล่น น้อย → มาก (Asc)",
+    "Ping น้อย → มาก",
+    "ผู้เล่น มาก → น้อย (Desc)",
+    "ตามลำดับ API (Asc)"
+)
+
+override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+
+    if (Build.VERSION.SDK_INT >= 33) {
+        requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 101)
+    }
+
+    val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+    loadKeywordRules()
+
+    val scroll = ScrollView(this).apply {
+        setBackgroundColor(Color.parseColor("#0B0F17"))
+    }
+
+    val root = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(44, 56, 44, 72)
+    }
+    scroll.addView(root)
+
+    fun addLabel(parent: LinearLayout, text: String) {
+        val tv = TextView(this).apply {
+            this.text = text
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13f
+            setPadding(0, 20, 0, 8)
+        }
+        parent.addView(tv)
+    }
+
+    fun styleInput(et: EditText) {
+        et.setTextColor(Color.parseColor("#F1F5F9"))
+        et.setHintTextColor(Color.parseColor("#64748B"))
+        et.textSize = 14f
+        et.setPadding(24, 18, 24, 18)
+        et.background = makeBoxBg("#0F172A", "#334155")
+    }
+
+    val title = TextView(this).apply {
+        text = "EggHopper · Android Floating Overlay"
+        setTextColor(Color.parseColor("#F8FAFC"))
+        textSize = 19f
+        setPadding(0, 0, 0, 8)
+    }
+    root.addView(title)
+
+    txtPermStatus = TextView(this).apply {
+        textSize = 12.5f
+        setPadding(0, 4, 0, 8)
+    }
+    root.addView(txtPermStatus)
+
+    addLabel(root, "Place ID")
+    edtPlaceId = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER
+        setText(prefs.getString("placeId", "107778070777162"))
+        styleInput(this)
+    }
+    root.addView(edtPlaceId)
+
+    addLabel(root, "Cookie .ROBLOSECURITY (ไม่บังคับ · ใช้เช็กคิว/ห้องตายก่อนเข้า)")
+    edtCookie = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        hint = "_|WARNING:-DO-NOT-SHARE-THIS..."
+        setText(prefs.getString("cookie", ""))
+        styleInput(this)
+    }
+    root.addView(edtCookie)
+
+    addLabel(root, "Ping สูงสุด (ms)")
+    edtMaxPing = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER
+        setText(prefs.getInt("maxPing", 100).toString())
+        styleInput(this)
+    }
+    root.addView(edtMaxPing)
+
+    addLabel(root, "จำนวนหน้าที่สแกน")
+    spnPages = Spinner(this).apply {
+        background = makeBoxBg("#0F172A", "#334155")
+        adapter = ArrayAdapter(
+            this@MainActivity,
+            android.R.layout.simple_spinner_dropdown_item,
+            arrayOf("1 หน้า", "2 หน้า", "3 หน้า", "4 หน้า", "5 หน้า", "6 หน้า", "7 หน้า")
+        )
+        setSelection((prefs.getInt("maxPages", 3) - 1).coerceIn(0, 6))
+    }
+    root.addView(spnPages)
+
+    addLabel(root, "รูปแบบจัดเรียง")
+    spnSort = Spinner(this).apply {
+        background = makeBoxBg("#0F172A", "#334155")
+        adapter = ArrayAdapter(
+            this@MainActivity,
+            android.R.layout.simple_spinner_dropdown_item,
+            sortLabels
+        )
+        val savedSort = prefs.getString("sortMode", "players_asc") ?: "players_asc"
+        setSelection(sortValues.indexOf(savedSort).coerceAtLeast(0))
+    }
+    root.addView(spnSort)
+
+    btnPermOverlay = Button(this).apply {
+        text = "ขอสิทธิ์แสดงทับแอปอื่น"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#1E293B", "#475569")
+        setOnClickListener {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+    root.addView(
+        btnPermOverlay,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 24 }
     )
 
-    private lateinit var edtPlaceId: EditText
-    private lateinit var edtCookie: EditText
-    private lateinit var edtMaxPing: EditText
-    private lateinit var spnPages: Spinner
-    private lateinit var spnSort: Spinner
-
-    private lateinit var txtPermStatus: TextView
-    private lateinit var btnPermOverlay: Button
-    private lateinit var btnPermBattery: Button
-
-    private lateinit var discordSection: LinearLayout
-    private lateinit var chkDiscordEnabled: CheckBox
-    private lateinit var chkDiscordAutoOpen: CheckBox
-    private lateinit var txtDiscordPerm: TextView
-    private lateinit var btnNotifAccess: Button
-    private lateinit var edtNewKeyword: EditText
-    private lateinit var keywordListContainer: LinearLayout
-    private lateinit var txtDiscordLogs: TextView
-
-    private val keywordRules = mutableListOf<KeywordRule>()
-
-    private val sortValues = arrayOf("players_asc", "ping_asc", "players_desc", "default")
-    private val sortLabels = arrayOf(
-        "ผู้เล่น น้อย → มาก (Asc)",
-        "Ping น้อย → มาก",
-        "ผู้เล่น มาก → น้อย (Desc)",
-        "ตามลำดับ API (Asc)"
-    )
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 101)
-        }
-
-        val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
-        loadKeywordRules()
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
-        }
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(44, 56, 44, 72)
-        }
-        scroll.addView(root)
-
-        fun addLabel(parent: LinearLayout, text: String) {
-            val tv = TextView(this).apply {
-                this.text = text
-                setTextColor(Color.parseColor("#CBD5E1"))
-                textSize = 13f
-                setPadding(0, 20, 0, 8)
-            }
-            parent.addView(tv)
-        }
-
-        fun styleInput(et: EditText) {
-            et.setTextColor(Color.parseColor("#F1F5F9"))
-            et.setHintTextColor(Color.parseColor("#64748B"))
-            et.textSize = 14f
-            et.setPadding(24, 18, 24, 18)
-            et.background = makeBoxBg("#0F172A", "#334155")
-        }
-
-        val title = TextView(this).apply {
-            text = "EggHopper · Android Floating Overlay"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 19f
-            setPadding(0, 0, 0, 8)
-        }
-        root.addView(title)
-
-        txtPermStatus = TextView(this).apply {
-            textSize = 12.5f
-            setPadding(0, 4, 0, 8)
-        }
-        root.addView(txtPermStatus)
-
-        addLabel(root, "Place ID")
-        edtPlaceId = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getString("placeId", "107778070777162"))
-            styleInput(this)
-        }
-        root.addView(edtPlaceId)
-
-        addLabel(root, "Cookie .ROBLOSECURITY (ไม่บังคับ · ใช้เช็กคิว/ห้องตายก่อนเข้า)")
-        edtCookie = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = "_|WARNING:-DO-NOT-SHARE-THIS..."
-            setText(prefs.getString("cookie", ""))
-            styleInput(this)
-        }
-        root.addView(edtCookie)
-
-        addLabel(root, "Ping สูงสุด (ms)")
-        edtMaxPing = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("maxPing", 100).toString())
-            styleInput(this)
-        }
-        root.addView(edtMaxPing)
-
-        addLabel(root, "จำนวนหน้าที่สแกน")
-        spnPages = Spinner(this).apply {
-            background = makeBoxBg("#0F172A", "#334155")
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                arrayOf("1 หน้า", "2 หน้า", "3 หน้า", "4 หน้า", "5 หน้า", "6 หน้า", "7 หน้า")
-            )
-            setSelection((prefs.getInt("maxPages", 3) - 1).coerceIn(0, 6))
-        }
-        root.addView(spnPages)
-
-        addLabel(root, "รูปแบบจัดเรียง")
-        spnSort = Spinner(this).apply {
-            background = makeBoxBg("#0F172A", "#334155")
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                sortLabels
-            )
-            val savedSort = prefs.getString("sortMode", "players_asc") ?: "players_asc"
-            setSelection(sortValues.indexOf(savedSort).coerceAtLeast(0))
-        }
-        root.addView(spnSort)
-
-        btnPermOverlay = Button(this).apply {
-            text = "ขอสิทธิ์แสดงทับแอปอื่น"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#1E293B", "#475569")
-            setOnClickListener {
+    btnPermBattery = Button(this).apply {
+        text = "อนุญาตทำงานเบื้องหลังไม่จำกัด (EggHopper)"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#1E293B", "#475569")
+        setOnClickListener {
+            try {
                 startActivity(
                     Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:$packageName")
                     )
                 )
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
-        }
-        root.addView(
-            btnPermOverlay,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 24 }
-        )
-
-        btnPermBattery = Button(this).apply {
-            text = "อนุญาตทำงานเบื้องหลังไม่จำกัด (EggHopper)"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#1E293B", "#475569")
-            setOnClickListener {
-                try {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                } catch (_: Exception) {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                }
-            }
-        }
-        root.addView(
-            btnPermBattery,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 12 }
-        )
-
-        val btnStart = Button(this).apply {
-            text = "บันทึกและเปิดแถบลอย (สลับเข้า Roblox)"
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = makeBoxBg("#059669", "#10B981")
-            setOnClickListener {
-                saveSettings()
-                if (!Settings.canDrawOverlays(this@MainActivity)) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "กรุณากดอนุญาตแสดงทับแอปอื่นก่อน",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    return@setOnClickListener
-                }
-                startForegroundService(Intent(this@MainActivity, OverlayService::class.java))
-                val robloxLaunch = packageManager.getLaunchIntentForPackage("com.roblox.client")
-                if (robloxLaunch != null) {
-                    robloxLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    startActivity(robloxLaunch)
-                } else {
-                    moveTaskToBack(true)
-                }
-            }
-        }
-        root.addView(
-            btnStart,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 18 }
-        )
-
-        // --- Discord Section (hidden automatically if Discord is not installed) ---
-        discordSection = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        val discordTitle = TextView(this).apply {
-            text = "ดักแจ้งเตือน Discord"
-            setTextColor(Color.parseColor("#60A5FA"))
-            textSize = 16f
-            setPadding(0, 40, 0, 6)
-        }
-        discordSection.addView(discordTitle)
-
-        txtDiscordPerm = TextView(this).apply {
-            textSize = 12.5f
-            setPadding(0, 0, 0, 8)
-        }
-        discordSection.addView(txtDiscordPerm)
-
-        btnNotifAccess = Button(this).apply {
-            text = "เปิดสิทธิ์เข้าถึงการแจ้งเตือน (Notification Access)"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#1D4ED8", "#3B82F6")
-            setOnClickListener {
-                saveSettings()
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            }
-        }
-        discordSection.addView(
-            btnNotifAccess,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 12 }
-        )
-
-        val btnDiscordAppInfo = Button(this).apply {
-            text = "เปิดตั้งค่า Discord (ตั้งแบตไม่จำกัด / Autostart)"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12f
-            background = makeBoxBg("#0F172A", "#334155")
-            setOnClickListener {
-                try {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:com.discord")
-                        )
-                    )
-                } catch (_: Exception) {
-                }
-            }
-        }
-        discordSection.addView(
-            btnDiscordAppInfo,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 10 }
-        )
-
-        chkDiscordEnabled = CheckBox(this).apply {
-            text = "เปิดดักแจ้งเตือนจากแอป Discord"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            isChecked = prefs.getBoolean("discord_enabled", true)
-            setOnCheckedChangeListener { _, _ -> saveSettings() }
-        }
-        discordSection.addView(chkDiscordEnabled)
-
-        chkDiscordAutoOpen = CheckBox(this).apply {
-            text = "คีย์เวิร์ดทั่วไป: เปิด Roblox อัตโนมัติด้วย (สำคัญเข้าเกมเสมอ)"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            isChecked = prefs.getBoolean("discord_auto_open", false)
-            setOnCheckedChangeListener { _, _ -> saveSettings() }
-        }
-        discordSection.addView(chkDiscordAutoOpen)
-
-        addLabel(discordSection, "เพิ่มคีย์เวิร์ด (★ สำคัญ = เสียง MP3 วน 3 ครั้ง + สแกนเข้าเกมทันที)")
-        edtNewKeyword = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT
-            hint = "พิมพ์ชื่ออีเวนต์หรือชื่อไข่ทีละคำ..."
-            styleInput(this)
-        }
-        discordSection.addView(edtNewKeyword)
-
-        val addBtns = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 10, 0, 14)
-        }
-        val btnAddNormal = Button(this).apply {
-            text = "+ เพิ่ม (ทั่วไป)"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#1E293B", "#3B82F6")
-            setOnClickListener { addKeyword(important = false) }
-        }
-        val btnAddImportant = Button(this).apply {
-            text = "+ เพิ่ม (★ สำคัญ)"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#B45309", "#F59E0B")
-            setOnClickListener { addKeyword(important = true) }
-        }
-        addBtns.addView(
-            btnAddNormal,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 10 }
-        )
-        addBtns.addView(
-            btnAddImportant,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        discordSection.addView(addBtns)
-
-        addLabel(discordSection, "คีย์เวิร์ดทั้งหมด (แตะป้ายเพื่อสลับ ทั่วไป ↔ ★ สำคัญ)")
-        keywordListContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        discordSection.addView(keywordListContainer)
-
-        addLabel(discordSection, "ข้อความ Discord ล่าสุดที่ดักได้ (5 รายการ)")
-        txtDiscordLogs = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 11.5f
-            setPadding(22, 18, 22, 18)
-            background = makeBoxBg("#0F172A", "#334155")
-        }
-        discordSection.addView(txtDiscordLogs)
-
-        val logBtns = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 12, 0, 0)
-        }
-        val btnRefreshLog = Button(this).apply {
-            text = "รีเฟรชรายการ"
-            setTextColor(Color.WHITE)
-            background = makeBoxBg("#1E293B", "#475569")
-            setOnClickListener { refreshStatusAndLogs() }
-        }
-        val btnClearLog = Button(this).apply {
-            text = "ล้างรายการ"
-            setTextColor(Color.parseColor("#FCA5A5"))
-            background = makeBoxBg("#1E293B", "#475569")
-            setOnClickListener {
-                getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
-                    .edit().putString("discord_logs", "[]").apply()
-                refreshStatusAndLogs()
-            }
-        }
-        logBtns.addView(
-            btnRefreshLog,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 12 }
-        )
-        logBtns.addView(
-            btnClearLog,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        discordSection.addView(logBtns)
-
-        root.addView(discordSection)
-
-        setContentView(scroll)
-        renderKeywordList()
-        refreshStatusAndLogs()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        refreshStatusAndLogs()
-    }
-
-    private fun makeBoxBg(bgHex: String, borderHex: String): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            setStroke(2, Color.parseColor(borderHex))
-            cornerRadius = 10f
         }
     }
+    root.addView(
+        btnPermBattery,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 12 }
+    )
 
-    private fun isPackageInstalled(pkg: String): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+    val btnStart = Button(this).apply {
+        text = "บันทึกและเปิดแถบลอย (สลับเข้า Roblox)"
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        background = makeBoxBg("#059669", "#10B981")
+        setOnClickListener {
+            saveSettings()
+            if (!Settings.canDrawOverlays(this@MainActivity)) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "กรุณากดอนุญาตแสดงทับแอปอื่นก่อน",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+            startForegroundService(Intent(this@MainActivity, OverlayService::class.java))
+            val robloxLaunch = packageManager.getLaunchIntentForPackage("com.roblox.client")
+            if (robloxLaunch != null) {
+                robloxLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                startActivity(robloxLaunch)
             } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(pkg, 0)
+                moveTaskToBack(true)
             }
-            true
-        } catch (_: Exception) {
-            false
         }
     }
+    root.addView(
+        btnStart,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 18 }
+    )
 
-    private fun isIgnoringBatteryOpt(): Boolean {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        return pm.isIgnoringBatteryOptimizations(packageName)
+    // --- Discord Section (hidden automatically if Discord is not installed) ---
+    discordSection = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
     }
 
-    private fun isNotificationAccessGranted(): Boolean {
-        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
-        return enabled.contains(packageName)
+    val discordTitle = TextView(this).apply {
+        text = "ดักแจ้งเตือน Discord"
+        setTextColor(Color.parseColor("#60A5FA"))
+        textSize = 16f
+        setPadding(0, 40, 0, 6)
     }
+    discordSection.addView(discordTitle)
 
-    private fun loadKeywordRules() {
-        keywordRules.clear()
-        val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
-        val v2 = prefs.getString("discord_keywords_v2", null)
-        if (v2 != null) {
+    txtDiscordPerm = TextView(this).apply {
+        textSize = 12.5f
+        setPadding(0, 0, 0, 8)
+    }
+    discordSection.addView(txtDiscordPerm)
+
+    btnNotifAccess = Button(this).apply {
+        text = "เปิดสิทธิ์เข้าถึงการแจ้งเตือน (Notification Access)"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#1D4ED8", "#3B82F6")
+        setOnClickListener {
+            saveSettings()
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+    }
+    discordSection.addView(
+        btnNotifAccess,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = 12 }
+    )
+
+    val btnDiscordAppInfo = Button(this).apply {
+        text = "เปิดตั้งค่า Discord (ตั้งแบตไม่จำกัด / Autostart)"
+        setTextColor(Color.parseColor("#CBD5E1"))
+        textSize = 12f
+        background = makeBoxBg("#0F172A", "#334155")
+        setOnClickListener {
             try {
-                val arr = JSONArray(v2)
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val w = o.optString("word", "").trim()
-                    if (w.isNotEmpty()) {
-                        keywordRules.add(KeywordRule(w, o.optBoolean("important", false)))
-                    }
-                }
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:com.discord")
+                    )
+                )
             } catch (_: Exception) {
             }
-            return
         }
-
-        // One-time migration from legacy comma-separated keywords
-        val legacy = prefs.getString("discord_keywords", "Butterfly Bloom, Slick Rick, Admin Abuse") ?: ""
-        legacy.split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .forEach { keywordRules.add(KeywordRule(it, false)) }
-        persistKeywordRules()
     }
+    discordSection.addView(
+        btnDiscordAppInfo,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = 10 }
+    )
 
-    private fun persistKeywordRules() {
-        val arr = JSONArray()
-        for (rule in keywordRules) {
-            arr.put(JSONObject().apply {
-                put("word", rule.word)
-                put("important", rule.important)
-            })
-        }
-        getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
-            .putString("discord_keywords_v2", arr.toString())
-            .apply()
+    chkDiscordEnabled = CheckBox(this).apply {
+        text = "เปิดดักแจ้งเตือนจากแอป Discord"
+        setTextColor(Color.parseColor("#E2E8F0"))
+        isChecked = prefs.getBoolean("discord_enabled", true)
+        setOnCheckedChangeListener { _, _ -> saveSettings() }
     }
+    discordSection.addView(chkDiscordEnabled)
 
-    private fun addKeyword(important: Boolean) {
-        val word = edtNewKeyword.text.toString().replace("\r", "").replace("\n", "").trim()
-        if (word.isEmpty()) {
-            Toast.makeText(this, "กรุณาพิมพ์คีย์เวิร์ดก่อน", Toast.LENGTH_SHORT).show()
-            return
+    chkDiscordAutoOpen = CheckBox(this).apply {
+        text = "คีย์เวิร์ดทั่วไป: เปิด Roblox อัตโนมัติด้วย (สำคัญเข้าเกมเสมอ)"
+        setTextColor(Color.parseColor("#E2E8F0"))
+        isChecked = prefs.getBoolean("discord_auto_open", false)
+        setOnCheckedChangeListener { _, _ -> saveSettings() }
+    }
+    discordSection.addView(chkDiscordAutoOpen)
+
+    addLabel(discordSection, "เพิ่มคีย์เวิร์ด (★ สำคัญ = เสียง MP3 วน 3 ครั้ง + สแกนเข้าเกมทันที)")
+    edtNewKeyword = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_TEXT
+        hint = "พิมพ์ชื่ออีเวนต์หรือชื่อไข่ทีละคำ..."
+        styleInput(this)
+    }
+    discordSection.addView(edtNewKeyword)
+
+    val addBtns = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, 10, 0, 14)
+    }
+    val btnAddNormal = Button(this).apply {
+        text = "+ เพิ่ม (ทั่วไป)"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#1E293B", "#3B82F6")
+        setOnClickListener { addKeyword(important = false) }
+    }
+    val btnAddImportant = Button(this).apply {
+        text = "+ เพิ่ม (★ สำคัญ)"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#B45309", "#F59E0B")
+        setOnClickListener { addKeyword(important = true) }
+    }
+    addBtns.addView(
+        btnAddNormal,
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 10 }
+    )
+    addBtns.addView(
+        btnAddImportant,
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    )
+    discordSection.addView(addBtns)
+
+    addLabel(discordSection, "คีย์เวิร์ดทั้งหมด (แตะป้ายเพื่อสลับ ทั่วไป ↔ ★ สำคัญ)")
+    keywordListContainer = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+    discordSection.addView(keywordListContainer)
+
+    addLabel(discordSection, "ข้อความ Discord ล่าสุดที่ดักได้ (5 รายการ)")
+    txtDiscordLogs = TextView(this).apply {
+        setTextColor(Color.parseColor("#CBD5E1"))
+        textSize = 11.5f
+        setPadding(22, 18, 22, 18)
+        background = makeBoxBg("#0F172A", "#334155")
+    }
+    discordSection.addView(txtDiscordLogs)
+
+    val logBtns = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, 12, 0, 0)
+    }
+    val btnRefreshLog = Button(this).apply {
+        text = "รีเฟรชรายการ"
+        setTextColor(Color.WHITE)
+        background = makeBoxBg("#1E293B", "#475569")
+        setOnClickListener { refreshStatusAndLogs() }
+    }
+    val btnClearLog = Button(this).apply {
+        text = "ล้างรายการ"
+        setTextColor(Color.parseColor("#FCA5A5"))
+        background = makeBoxBg("#1E293B", "#475569")
+        setOnClickListener {
+            getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+                .edit().putString("discord_logs", "[]").apply()
+            refreshStatusAndLogs()
         }
-        val existsIdx = keywordRules.indexOfFirst { it.word.equals(word, ignoreCase = true) }
-        if (existsIdx >= 0) {
-            keywordRules[existsIdx] = KeywordRule(keywordRules[existsIdx].word, important)
+    }
+    logBtns.addView(
+        btnRefreshLog,
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 12 }
+    )
+    logBtns.addView(
+        btnClearLog,
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    )
+    discordSection.addView(logBtns)
+
+    root.addView(discordSection)
+
+    setContentView(scroll)
+    renderKeywordList()
+    refreshStatusAndLogs()
+}
+
+override fun onResume() {
+    super.onResume()
+    refreshStatusAndLogs()
+}
+
+private fun makeBoxBg(bgHex: String, borderHex: String): GradientDrawable {
+    return GradientDrawable().apply {
+        setColor(Color.parseColor(bgHex))
+        setStroke(2, Color.parseColor(borderHex))
+        cornerRadius = 10f
+    }
+}
+
+private fun isPackageInstalled(pkg: String): Boolean {
+    return try {
+        if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
         } else {
-            keywordRules.add(KeywordRule(word, important))
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(pkg, 0)
         }
-        edtNewKeyword.setText("")
-        persistKeywordRules()
-        renderKeywordList()
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun isIgnoringBatteryOpt(): Boolean {
+    val pm = getSystemService(POWER_SERVICE) as PowerManager
+    return pm.isIgnoringBatteryOptimizations(packageName)
+}
+
+private fun isNotificationAccessGranted(): Boolean {
+    val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+    return enabled.contains(packageName)
+}
+
+private fun loadKeywordRules() {
+    keywordRules.clear()
+    val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+    val v2 = prefs.getString("discord_keywords_v2", null)
+    if (v2 != null) {
+        try {
+            val arr = JSONArray(v2)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val w = o.optString("word", "").trim()
+                if (w.isNotEmpty()) {
+                    keywordRules.add(KeywordRule(w, o.optBoolean("important", false)))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return
     }
 
-    private fun renderKeywordList() {
-        keywordListContainer.removeAllViews()
-        if (keywordRules.isEmpty()) {
-            val emptyTv = TextView(this).apply {
-                text = "ยังไม่มีคีย์เวิร์ด (ว่าง = แจ้งเตือนทุกข้อความจาก Discord)"
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 12f
-                setPadding(18, 16, 18, 16)
-                background = makeBoxBg("#0F172A", "#334155")
-            }
-            keywordListContainer.addView(emptyTv)
-            return
+    // One-time migration from legacy comma-separated keywords
+    val legacy = prefs.getString("discord_keywords", "Butterfly Bloom, Slick Rick, Admin Abuse") ?: ""
+    legacy.split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .forEach { keywordRules.add(KeywordRule(it, false)) }
+    persistKeywordRules()
+}
+
+private fun persistKeywordRules() {
+    val arr = JSONArray()
+    for (rule in keywordRules) {
+        arr.put(JSONObject().apply {
+            put("word", rule.word)
+            put("important", rule.important)
+        })
+    }
+    getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
+        .putString("discord_keywords_v2", arr.toString())
+        .apply()
+}
+
+private fun addKeyword(important: Boolean) {
+    val word = edtNewKeyword.text.toString().replace("\r", "").replace("\n", "").trim()
+    if (word.isEmpty()) {
+        Toast.makeText(this, "กรุณาพิมพ์คีย์เวิร์ดก่อน", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val existsIdx = keywordRules.indexOfFirst { it.word.equals(word, ignoreCase = true) }
+    if (existsIdx >= 0) {
+        keywordRules[existsIdx] = KeywordRule(keywordRules[existsIdx].word, important)
+    } else {
+        keywordRules.add(KeywordRule(word, important))
+    }
+    edtNewKeyword.setText("")
+    persistKeywordRules()
+    renderKeywordList()
+}
+
+private fun renderKeywordList() {
+    keywordListContainer.removeAllViews()
+    if (keywordRules.isEmpty()) {
+        val emptyTv = TextView(this).apply {
+            text = "ยังไม่มีคีย์เวิร์ด (ว่าง = แจ้งเตือนทุกข้อความจาก Discord)"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(18, 16, 18, 16)
+            background = makeBoxBg("#0F172A", "#334155")
         }
+        keywordListContainer.addView(emptyTv)
+        return
+    }
 
-        for (i in keywordRules.indices) {
-            val rule = keywordRules[i]
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(18, 10, 14, 10)
-                background = makeBoxBg(
-                    if (rule.important) "#2D1E07" else "#0F172A",
-                    if (rule.important) "#F59E0B" else "#334155"
-                )
-            }
-
-            val badgeBtn = Button(this).apply {
-                text = if (rule.important) "★ สำคัญ" else "ทั่วไป"
-                isAllCaps = false
-                textSize = 11f
-                setTextColor(Color.WHITE)
-                setPadding(16, 6, 16, 6)
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
-                background = makeBoxBg(
-                    if (rule.important) "#B45309" else "#1E293B",
-                    if (rule.important) "#F59E0B" else "#475569"
-                )
-                setOnClickListener {
-                    keywordRules[i] = rule.copy(important = !rule.important)
-                    persistKeywordRules()
-                    renderKeywordList()
-                }
-            }
-
-            val wordTv = TextView(this).apply {
-                text = rule.word
-                setTextColor(Color.parseColor("#F1F5F9"))
-                textSize = 13f
-                setPadding(18, 0, 12, 0)
-            }
-
-            val delBtn = Button(this).apply {
-                text = "ลบ"
-                isAllCaps = false
-                textSize = 11f
-                setTextColor(Color.parseColor("#FCA5A5"))
-                setPadding(18, 6, 18, 6)
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
-                background = makeBoxBg("#3B1219", "#7F1D1D")
-                setOnClickListener {
-                    keywordRules.removeAt(i)
-                    persistKeywordRules()
-                    renderKeywordList()
-                }
-            }
-
-            row.addView(badgeBtn)
-            row.addView(wordTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(delBtn)
-
-            keywordListContainer.addView(
-                row,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 8 }
+    for (i in keywordRules.indices) {
+        val rule = keywordRules[i]
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(18, 10, 14, 10)
+            background = makeBoxBg(
+                if (rule.important) "#2D1E07" else "#0F172A",
+                if (rule.important) "#F59E0B" else "#334155"
             )
         }
-    }
 
-    private fun refreshStatusAndLogs() {
-        val overlayOk = Settings.canDrawOverlays(this)
-        val batteryOk = isIgnoringBatteryOpt()
-        val hasDiscord = isPackageInstalled("com.discord")
-        val notifOk = isNotificationAccessGranted()
-
-        btnPermOverlay.visibility = if (overlayOk) View.GONE else View.VISIBLE
-        btnPermBattery.visibility = if (batteryOk) View.GONE else View.VISIBLE
-
-        val summary = mutableListOf<String>()
-        summary.add(if (overlayOk) "✓ หน้าต่างลอย" else "• หน้าต่างลอย (ยังไม่อนุญาต)")
-        summary.add(if (batteryOk) "✓ แบตไม่จำกัด" else "• แบต (ยังไม่เปิด)")
-        txtPermStatus.text = summary.joinToString("  |  ")
-        txtPermStatus.setTextColor(Color.parseColor(if (overlayOk && batteryOk) "#34D399" else "#FBBF24"))
-
-        // Hide entire Discord section if Discord is not installed
-        discordSection.visibility = if (hasDiscord) View.VISIBLE else View.GONE
-        if (!hasDiscord) return
-
-        btnNotifAccess.visibility = if (notifOk) View.GONE else View.VISIBLE
-        txtDiscordPerm.text = if (notifOk) {
-            "✓ สิทธิ์อ่านแจ้งเตือน Discord: พร้อมใช้งาน"
-        } else {
-            "• สิทธิ์อ่านแจ้งเตือน Discord: ยังไม่ได้อนุญาต"
-        }
-        txtDiscordPerm.setTextColor(Color.parseColor(if (notifOk) "#34D399" else "#FBBF24"))
-
-        val rawLogs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
-            .getString("discord_logs", "[]") ?: "[]"
-        val arr = try {
-            JSONArray(rawLogs)
-        } catch (_: Exception) {
-            JSONArray()
-        }
-        if (arr.length() == 0) {
-            txtDiscordLogs.text = "ยังไม่มีข้อความ Discord เข้ามา\n(ลองให้แจ้งเตือนเด้ง 1 ครั้งแล้วกดรีเฟรช)"
-        } else {
-            val sb = StringBuilder()
-            for (i in 0 until arr.length()) {
-                if (i > 0) sb.append("\n\n")
-                sb.append(arr.optString(i))
+        val badgeBtn = Button(this).apply {
+            text = if (rule.important) "★ สำคัญ" else "ทั่วไป"
+            isAllCaps = false
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(16, 6, 16, 6)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = makeBoxBg(
+                if (rule.important) "#B45309" else "#1E293B",
+                if (rule.important) "#F59E0B" else "#475569"
+            )
+            setOnClickListener {
+                keywordRules[i] = rule.copy(important = !rule.important)
+                persistKeywordRules()
+                renderKeywordList()
             }
-            txtDiscordLogs.text = sb.toString()
         }
-    }
 
-    private fun saveSettings() {
-        val rawPlace = edtPlaceId.text.toString().trim()
-        val cleanPlace = rawPlace.replace(Regex("[^0-9]"), "").ifEmpty { "107778070777162" }
-        val cleanCookie = edtCookie.text.toString().replace("\r", "").replace("\n", "").trim()
-        val maxPing = edtMaxPing.text.toString().toIntOrNull()?.coerceIn(10, 2000) ?: 100
-        val maxPages = (spnPages.selectedItemPosition + 1).coerceIn(1, 7)
-        val sortMode = sortValues.getOrElse(spnSort.selectedItemPosition) { "players_asc" }
+        val wordTv = TextView(this).apply {
+            text = rule.word
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 13f
+            setPadding(18, 0, 12, 0)
+        }
 
-        getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
-            .putString("placeId", cleanPlace)
-            .putString("cookie", cleanCookie)
-            .putInt("maxPing", maxPing)
-            .putInt("maxPages", maxPages)
-            .putString("sortMode", sortMode)
-            .putBoolean("discord_enabled", chkDiscordEnabled.isChecked)
-            .putBoolean("discord_auto_open", chkDiscordAutoOpen.isChecked)
-            .apply()
+        val delBtn = Button(this).apply {
+            text = "ลบ"
+            isAllCaps = false
+            textSize = 11f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setPadding(18, 6, 18, 6)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = makeBoxBg("#3B1219", "#7F1D1D")
+            setOnClickListener {
+                keywordRules.removeAt(i)
+                persistKeywordRules()
+                renderKeywordList()
+            }
+        }
+
+        row.addView(badgeBtn)
+        row.addView(wordTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(delBtn)
+
+        keywordListContainer.addView(
+            row,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 8 }
+        )
     }
+}
+
+private fun refreshStatusAndLogs() {
+    val overlayOk = Settings.canDrawOverlays(this)
+    val batteryOk = isIgnoringBatteryOpt()
+    val hasDiscord = isPackageInstalled("com.discord")
+    val notifOk = isNotificationAccessGranted()
+
+    btnPermOverlay.visibility = if (overlayOk) View.GONE else View.VISIBLE
+    btnPermBattery.visibility = if (batteryOk) View.GONE else View.VISIBLE
+
+    val summary = mutableListOf<String>()
+    summary.add(if (overlayOk) "✓ หน้าต่างลอย" else "• หน้าต่างลอย (ยังไม่อนุญาต)")
+    summary.add(if (batteryOk) "✓ แบตไม่จำกัด" else "• แบต (ยังไม่เปิด)")
+    txtPermStatus.text = summary.joinToString("  |  ")
+    txtPermStatus.setTextColor(Color.parseColor(if (overlayOk && batteryOk) "#34D399" else "#FBBF24"))
+
+    // Hide entire Discord section if Discord is not installed
+    discordSection.visibility = if (hasDiscord) View.VISIBLE else View.GONE
+    if (!hasDiscord) return
+
+    btnNotifAccess.visibility = if (notifOk) View.GONE else View.VISIBLE
+    txtDiscordPerm.text = if (notifOk) {
+        "✓ สิทธิ์อ่านแจ้งเตือน Discord: พร้อมใช้งาน"
+    } else {
+        "• สิทธิ์อ่านแจ้งเตือน Discord: ยังไม่ได้อนุญาต"
+    }
+    txtDiscordPerm.setTextColor(Color.parseColor(if (notifOk) "#34D399" else "#FBBF24"))
+
+    val rawLogs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+        .getString("discord_logs", "[]") ?: "[]"
+    val arr = try {
+        JSONArray(rawLogs)
+    } catch (_: Exception) {
+        JSONArray()
+    }
+    if (arr.length() == 0) {
+        txtDiscordLogs.text = "ยังไม่มีข้อความ Discord เข้ามา\n(ลองให้แจ้งเตือนเด้ง 1 ครั้งแล้วกดรีเฟรช)"
+    } else {
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            if (i > 0) sb.append("\n\n")
+            sb.append(arr.optString(i))
+        }
+        txtDiscordLogs.text = sb.toString()
+    }
+}
+
+private fun saveSettings() {
+    val rawPlace = edtPlaceId.text.toString().trim()
+    val cleanPlace = rawPlace.replace(Regex("[^0-9]"), "").ifEmpty { "107778070777162" }
+    val cleanCookie = edtCookie.text.toString().replace("\r", "").replace("\n", "").trim()
+    val maxPing = edtMaxPing.text.toString().toIntOrNull()?.coerceIn(10, 2000) ?: 100
+    val maxPages = (spnPages.selectedItemPosition + 1).coerceIn(1, 7)
+    val sortMode = sortValues.getOrElse(spnSort.selectedItemPosition) { "players_asc" }
+
+    getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
+        .putString("placeId", cleanPlace)
+        .putString("cookie", cleanCookie)
+        .putInt("maxPing", maxPing)
+        .putInt("maxPages", maxPages)
+        .putString("sortMode", sortMode)
+        .putBoolean("discord_enabled", chkDiscordEnabled.isChecked)
+        .putBoolean("discord_auto_open", chkDiscordAutoOpen.isChecked)
+        .apply()
 }
