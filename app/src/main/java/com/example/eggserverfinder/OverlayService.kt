@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
@@ -16,6 +17,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -62,7 +65,9 @@ class OverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var overlayRoot: FrameLayout
     private lateinit var expandedBox: LinearLayout
+    private lateinit var miniBar: LinearLayout
     private lateinit var miniBubble: Button
+    private lateinit var miniBtnNext: Button
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     private lateinit var btnScan: Button
@@ -78,7 +83,9 @@ class OverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scanCancelFlag = AtomicBoolean(false)
 
+    // topQueue holds Top-2 per page ordered LAST scanned page first
     private val topQueue = mutableListOf<String>()
+    // allQueue holds all remaining valid rooms in sorted order (used after topQueue runs out)
     private val allQueue = mutableListOf<String>()
     private val dismissedIds = hashSetOf<String>()
     private val joinedHistory = hashMapOf<String, Long>()
@@ -95,6 +102,12 @@ class OverlayService : Service() {
     private var isCollapsed = false
     private var nextReadyAtMs = 0L
 
+    // UI state cache keys to avoid reallocating GradientDrawable every second
+    private var lastScanKey = ""
+    private var lastBackKey = ""
+    private var lastNextKey = ""
+    private var lastLoadKey = ""
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateButtonsState()
@@ -109,12 +122,24 @@ class OverlayService : Service() {
         startOverlayForeground()
         loadPersistedState()
         buildOverlayView()
+        ensureDiscordListenerBound()
         mainHandler.post(tickRunnable)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "ACTION_TOGGLE_COLLAPSE" && ::expandedBox.isInitialized) {
-            setCollapsed(!isCollapsed)
+        ensureDiscordListenerBound()
+        when (intent?.action) {
+            "ACTION_TOGGLE_COLLAPSE" -> {
+                if (::expandedBox.isInitialized) {
+                    setCollapsed(!isCollapsed)
+                }
+            }
+            "ACTION_IMPORTANT_TRIGGER" -> {
+                val kw = intent.getStringExtra("keyword").orEmpty()
+                val jobId = intent.getStringExtra("jobId").orEmpty()
+                val placeId = intent.getStringExtra("placeId").orEmpty()
+                handleImportantKeywordTrigger(kw, jobId, placeId)
+            }
         }
         return START_STICKY
     }
@@ -129,6 +154,57 @@ class OverlayService : Service() {
             }
         }
         super.onDestroy()
+    }
+
+    private fun ensureDiscordListenerBound() {
+        try {
+            val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return
+            if (enabled.contains(packageName)) {
+                NotificationListenerService.requestRebind(
+                    ComponentName(this, DiscordAlertService::class.java)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleImportantKeywordTrigger(keyword: String, jobId: String, placeId: String) {
+        if (isJoining) return
+        val label = keyword.ifBlank { "สำคัญ" }
+        setStatus("★ พบ '$label' · กำลังสแกนและเข้าเกมอัตโนมัติ...")
+
+        if (jobId.isNotBlank()) {
+            val (defaultPlace, cookie, _) = getCfg()
+            val targetPlace = placeId.ifBlank { defaultPlace }
+            isJoining = true
+            updateButtonsState()
+            Thread {
+                var ready = true
+                if (cookie.isNotBlank()) {
+                    val chk = testServerJoinable(targetPlace, jobId, cookie)
+                    if (chk.kind == "Queued" || chk.kind == "Dead" || chk.kind == "Unknown") {
+                        ready = false
+                    }
+                }
+                val finalReady = ready
+                mainHandler.post {
+                    isJoining = false
+                    updateButtonsState()
+                    if (finalReady) {
+                        launchRobloxServer(jobId, targetPlace, fromSaved = false, fromBack = false)
+                    } else {
+                        startServerScan(autoJoinAfter = true)
+                    }
+                }
+            }.start()
+            return
+        }
+
+        if (isScanning) {
+            scanCancelFlag.set(true)
+            isScanning = false
+        }
+        startServerScan(autoJoinAfter = true)
     }
 
     private fun startOverlayForeground() {
@@ -196,6 +272,13 @@ class OverlayService : Service() {
 
         overlayRoot = FrameLayout(this)
 
+        // --- Collapsed Mini Bar: [EH] [▶] ---
+        miniBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+
         miniBubble = Button(this).apply {
             text = "EH"
             isAllCaps = false
@@ -206,9 +289,25 @@ class OverlayService : Service() {
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            background = makeBg("#D90F172A", "#10B981", 40f)
-            layoutParams = FrameLayout.LayoutParams(px(40), px(40))
-            visibility = View.GONE
+            background = makeBg("#D90F172A", "#64748B", 40f)
+            layoutParams = LinearLayout.LayoutParams(px(38), px(38)).apply {
+                rightMargin = px(4)
+            }
+        }
+
+        miniBtnNext = Button(this).apply {
+            text = "▶"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = makeBg("#D9182236", "#334155", 40f)
+            layoutParams = LinearLayout.LayoutParams(px(38), px(38))
+            setOnClickListener { invokeNextQueuedServer() }
         }
 
         var bInitX = 0
@@ -250,6 +349,10 @@ class OverlayService : Service() {
             }
         }
 
+        miniBar.addView(miniBubble)
+        miniBar.addView(miniBtnNext)
+
+        // --- Expanded Control Bar ---
         expandedBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(5), px(5), px(5), px(5))
@@ -273,10 +376,9 @@ class OverlayService : Service() {
                 minHeight = 0
                 minimumHeight = 0
                 background = makeBg(bg, border)
-                val lp = LinearLayout.LayoutParams(px(wDp), px(30)).apply {
+                layoutParams = LinearLayout.LayoutParams(px(wDp), px(30)).apply {
                     rightMargin = px(3)
                 }
-                layoutParams = lp
             }
         }
 
@@ -349,7 +451,7 @@ class OverlayService : Service() {
         }
 
         overlayRoot.addView(expandedBox)
-        overlayRoot.addView(miniBubble)
+        overlayRoot.addView(miniBar)
         windowManager.addView(overlayRoot, layoutParams)
         updateButtonsState()
     }
@@ -357,7 +459,7 @@ class OverlayService : Service() {
     private fun setCollapsed(collapse: Boolean) {
         isCollapsed = collapse
         expandedBox.visibility = if (collapse) View.GONE else View.VISIBLE
-        miniBubble.visibility = if (collapse) View.VISIBLE else View.GONE
+        miniBar.visibility = if (collapse) View.VISIBLE else View.GONE
         try {
             windowManager.updateViewLayout(overlayRoot, layoutParams)
         } catch (_: Exception) {
@@ -382,10 +484,10 @@ class OverlayService : Service() {
             updateButtonsState()
             return
         }
-        startServerScan()
+        startServerScan(autoJoinAfter = false)
     }
 
-    private fun startServerScan() {
+    private fun startServerScan(autoJoinAfter: Boolean = false) {
         if (isScanning) return
         val (placeId, cookie, rest) = getCfg()
         val (maxPing, maxPages, sortMode) = rest
@@ -401,8 +503,8 @@ class OverlayService : Service() {
 
         Thread {
             val rawAll = mutableListOf<ServerItem>()
-            val top2All = mutableListOf<String>()
-            val seenTop2 = hashSetOf<String>()
+            // Collect Top-2 per page in scanned order; reverse after scan so LAST page comes FIRST
+            val pagesTop2 = mutableListOf<List<String>>()
             val seenAll = hashSetOf<String>()
             var orderCounter = 0
             var cursor = ""
@@ -485,10 +587,20 @@ class OverlayService : Service() {
                     }
 
                     val sortedPage = sortServers(pageCandidates, sortMode)
+                    val pageTop2 = mutableListOf<String>()
                     for (k in 0 until minOf(2, sortedPage.size)) {
-                        val pickId = sortedPage[k].id
-                        if (seenTop2.add(pickId)) {
-                            top2All.add(pickId)
+                        pageTop2.add(sortedPage[k].id)
+                    }
+                    if (pageTop2.isNotEmpty()) {
+                        pagesTop2.add(pageTop2)
+                    }
+
+                    // Build reversed Top-2 queue (last scanned page first)
+                    val reversedTop2 = mutableListOf<String>()
+                    val seenTop = hashSetOf<String>()
+                    for (pIdx in pagesTop2.size - 1 downTo 0) {
+                        for (sid in pagesTop2[pIdx]) {
+                            if (seenTop.add(sid)) reversedTop2.add(sid)
                         }
                     }
 
@@ -501,11 +613,11 @@ class OverlayService : Service() {
 
                     mainHandler.post {
                         topQueue.clear()
-                        topQueue.addAll(top2All.filter { !dismissedIds.contains(it) })
+                        topQueue.addAll(reversedTop2.filter { !dismissedIds.contains(it) })
                         allQueue.clear()
                         allQueue.addAll(sortedTotal.map { it.id }.filter { !dismissedIds.contains(it) })
                         updateButtonsState()
-                        setStatus("หน้า $page/$maxPages · พบ ${allQueue.size} ห้อง (คิว ${topQueue.size})")
+                        setStatus("หน้า $page/$maxPages · พบ ${allQueue.size} ห้อง (Top2 หน้าท้ายก่อน: ${topQueue.size})")
                     }
 
                     if (nextCursor.isBlank()) break
@@ -514,13 +626,17 @@ class OverlayService : Service() {
             } catch (e: Exception) {
                 mainHandler.post { setStatus("สแกนผิดพลาด: ${e.message ?: "Network"}") }
             } finally {
+                val cancelled = scanCancelFlag.get()
                 mainHandler.post {
                     isScanning = false
                     updateButtonsState()
                     if (allQueue.isEmpty()) {
                         setStatus("ไม่พบห้องที่ผ่านเกณฑ์ (Ping <= $maxPing)")
                     } else {
-                        setStatus("สแกนเสร็จ · พร้อม ${allQueue.size} ห้อง")
+                        setStatus("สแกนเสร็จ · หน้าท้ายขึ้นก่อน (Top2: ${topQueue.size}, ทั้งหมด: ${allQueue.size})")
+                        if (autoJoinAfter && !cancelled && !isJoining) {
+                            joinWithPrecheck(getCandidateIds())
+                        }
                     }
                 }
             }
@@ -536,6 +652,7 @@ class OverlayService : Service() {
         }
     }
 
+    // Priority: 1) Top-2 from each page (last scanned page first), 2) ALL remaining scanned rooms
     private fun getCandidateIds(): List<String> {
         val result = mutableListOf<String>()
         val seen = hashSetOf<String>()
@@ -675,7 +792,7 @@ class OverlayService : Service() {
     private fun joinWithPrecheck(candidates: List<String>) {
         if (isJoining) return
         if (candidates.isEmpty()) {
-            if (!isScanning) startServerScan()
+            if (!isScanning) startServerScan(autoJoinAfter = false)
             return
         }
 
@@ -702,7 +819,8 @@ class OverlayService : Service() {
                             dismissedIds.add(cid)
                             joinedHistory[cid] = System.currentTimeMillis() / 1000L
                             val txt = if (chk.kind == "Queued") {
-                                "ห้อง $shortId เต็ม/ติดคิว · ข้ามไปห้องถัดไป..."
+                                val qTxt = if (chk.queuePos > 0) " (คิวที่ ${chk.queuePos})" else ""
+                                "ห้อง $shortId ต้องต่อคิว$qTxt · ข้ามไปห้องถัดไป..."
                             } else {
                                 "ห้อง $shortId ปิดไปแล้ว · ข้ามไปห้องถัดไป..."
                             }
@@ -713,7 +831,6 @@ class OverlayService : Service() {
                             skippedUnknownCount++
                             val detail = formatUnknownDetail(chk)
                             lastUnknownDetail = detail
-                            // Skip to next room WITHOUT deleting from queue or 5-min history
                             mainHandler.post {
                                 setStatus("ห้อง $shortId สถานะไม่แน่นอน ($detail) · ข้ามไปห้องถัดไป (ไม่ลบ)...")
                             }
@@ -739,7 +856,7 @@ class OverlayService : Service() {
                     updateButtonsState()
                     if (finalNeedRescan && !isScanning) {
                         setStatus("ห้องในรายการไม่ว่างแล้ว · กำลังสแกนใหม่...")
-                        startServerScan()
+                        startServerScan(autoJoinAfter = false)
                     } else if (finalChosen == null && finalUnknownCount > 0) {
                         setStatus("ไม่พบห้องที่ยืนยันพร้อมเข้า ($finalUnknownDetail) · เก็บรายการเดิมไว้")
                     }
@@ -774,7 +891,7 @@ class OverlayService : Service() {
                         val chk = testServerJoinable(pid, prev.id, cookie)
                         if (chk.kind == "Queued" || chk.kind == "Dead" || chk.kind == "Unknown") {
                             val reason = when (chk.kind) {
-                                "Queued" -> "เต็ม/ติดคิว"
+                                "Queued" -> "ต้องต่อคิว"
                                 "Dead" -> "ปิดไปแล้ว"
                                 else -> "สถานะไม่แน่นอน (${formatUnknownDetail(chk)})"
                             }
@@ -803,7 +920,7 @@ class OverlayService : Service() {
                             joinWithPrecheck(nextCands)
                         } else if (!isScanning) {
                             setStatus("เซิร์ฟเดิมและคิวไม่ว่าง · กำลังสแกนใหม่...")
-                            startServerScan()
+                            startServerScan(autoJoinAfter = false)
                         }
                     }
                 }
@@ -825,6 +942,7 @@ class OverlayService : Service() {
         setStatus("Save ห้อง ${curr.id.take(8)} ไว้แล้ว (5 นาที)")
     }
 
+    // Exception per requirement #10: Saved room DOES NOT skip when queued — allow entering queue!
     private fun loadSavedRoom() {
         if (isJoining) return
         val sId = savedSlotId
@@ -843,22 +961,32 @@ class OverlayService : Service() {
         updateButtonsState()
         Thread {
             var ok = true
+            var queuedMsg: String? = null
             if (cookie.isNotBlank()) {
                 mainHandler.post { setStatus("ตรวจสถานะห้องที่ Save $shortId...") }
                 val chk = testServerJoinable(pid, sId, cookie)
-                if (chk.kind == "Queued" || chk.kind == "Dead" || chk.kind == "Unknown") {
-                    ok = false
-                    val msg = when (chk.kind) {
-                        "Queued" -> "ห้องที่ Save $shortId เต็ม/ติดคิว · ยังไม่ย้ายห้อง"
-                        "Dead" -> "ห้องที่ Save $shortId ปิดไปแล้ว · ยังไม่ย้ายห้อง"
-                        else -> "ห้องที่ Save $shortId สถานะไม่แน่นอน (${formatUnknownDetail(chk)}) · ยังไม่ย้ายห้อง"
+                when (chk.kind) {
+                    "Queued" -> {
+                        val qTxt = if (chk.queuePos > 0) " (คิวที่ ${chk.queuePos})" else ""
+                        queuedMsg = "ห้องที่ Save $shortId มีคิว$qTxt · เข้าต่อคิวตามที่เซฟไว้..."
                     }
-                    mainHandler.post { setStatus(msg) }
+                    "Dead" -> {
+                        ok = false
+                        mainHandler.post { setStatus("ห้องที่ Save $shortId ปิดไปแล้ว · ยังไม่ย้ายห้อง") }
+                    }
+                    "Unknown" -> {
+                        ok = false
+                        mainHandler.post {
+                            setStatus("ห้องที่ Save $shortId สถานะไม่แน่นอน (${formatUnknownDetail(chk)}) · ยังไม่ย้ายห้อง")
+                        }
+                    }
                 }
             }
             val finalOk = ok
+            val finalQueuedMsg = queuedMsg
             mainHandler.post {
                 if (finalOk) {
+                    if (finalQueuedMsg != null) setStatus(finalQueuedMsg)
                     launchRobloxServer(sId, pid, fromSaved = true, fromBack = false)
                 }
                 isJoining = false
@@ -900,7 +1028,9 @@ class OverlayService : Service() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
-            setStatus(if (fromBack) "ย้อนกลับเซิร์ฟเดิม $shortId..." else "เปิดเข้าห้อง $shortId...")
+            if (!fromSaved) {
+                setStatus(if (fromBack) "ย้อนกลับเซิร์ฟเดิม $shortId..." else "เปิดเข้าห้อง $shortId...")
+            }
         } catch (_: Exception) {
             setStatus("ไม่พบแอป Roblox ในเครื่อง")
         }
@@ -909,26 +1039,42 @@ class OverlayService : Service() {
     private fun updateButtonsState() {
         val nowMs = System.currentTimeMillis()
 
-        btnScan.text = if (isScanning) "หยุด" else "สแกน"
-        btnScan.background = if (isScanning) makeBg("#DC2626", "#EF4444") else makeBg("#2563EB", "#3B82F6")
+        val scanKey = "$isScanning"
+        if (scanKey != lastScanKey) {
+            lastScanKey = scanKey
+            btnScan.text = if (isScanning) "หยุด" else "สแกน"
+            btnScan.background = if (isScanning) makeBg("#DC2626", "#EF4444") else makeBg("#2563EB", "#3B82F6")
+        }
 
         val backCnt = prevServers.size
         val canBack = backCnt > 0 && !isJoining
-        btnBack.isEnabled = canBack
-        btnBack.text = if (backCnt > 0) "◀ ($backCnt)" else "◀"
-        btnBack.background = if (canBack) makeBg("#182236", "#3B82F6") else makeBg("#182236", "#334155")
-        btnBack.setTextColor(Color.parseColor(if (canBack) "#F1F5F9" else "#64748B"))
+        val backKey = "$canBack|$backCnt"
+        if (backKey != lastBackKey) {
+            lastBackKey = backKey
+            btnBack.isEnabled = canBack
+            btnBack.text = if (backCnt > 0) "◀ ($backCnt)" else "◀"
+            btnBack.background = if (canBack) makeBg("#182236", "#3B82F6") else makeBg("#182236", "#334155")
+            btnBack.setTextColor(Color.parseColor(if (canBack) "#F1F5F9" else "#64748B"))
+        }
 
         val hasNext = getCandidateIds().isNotEmpty()
         val canNext = hasNext && !isJoining && nowMs >= nextReadyAtMs
-        btnNext.isEnabled = canNext
-        btnNext.background = if (canNext) makeBg("#059669", "#10B981") else makeBg("#182236", "#334155")
-        btnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
+        val nextKey = "$canNext|$isScanning"
+        if (nextKey != lastNextKey) {
+            lastNextKey = nextKey
+            btnNext.isEnabled = canNext
+            btnNext.background = if (canNext) makeBg("#059669", "#10B981") else makeBg("#182236", "#334155")
+            btnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
 
-        miniBubble.background = when {
-            isScanning -> makeBg("#D91E293B", "#3B82F6", 40f)
-            canNext -> makeBg("#D9064E3B", "#10B981", 40f)
-            else -> makeBg("#D90F172A", "#64748B", 40f)
+            miniBtnNext.isEnabled = canNext
+            miniBtnNext.background = if (canNext) makeBg("#D9059669", "#10B981", 40f) else makeBg("#D9182236", "#334155", 40f)
+            miniBtnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
+
+            miniBubble.background = when {
+                isScanning -> makeBg("#D91E293B", "#3B82F6", 40f)
+                canNext -> makeBg("#D9064E3B", "#10B981", 40f)
+                else -> makeBg("#D90F172A", "#64748B", 40f)
+            }
         }
 
         val sId = savedSlotId
@@ -937,23 +1083,36 @@ class OverlayService : Service() {
             if (remSec <= 0) {
                 savedSlotId = null
                 persistState()
+                val loadKey = "empty"
+                if (loadKey != lastLoadKey) {
+                    lastLoadKey = loadKey
+                    btnLoad.isEnabled = false
+                    btnLoad.text = "Load"
+                    btnLoad.background = makeBg("#182236", "#334155")
+                    btnLoad.setTextColor(Color.parseColor("#64748B"))
+                }
+            } else {
+                val mm = remSec / 60
+                val ss = remSec % 60
+                val txt = String.format("%02d:%02d", mm, ss)
+                val loadKey = "$txt|$isJoining"
+                if (loadKey != lastLoadKey) {
+                    lastLoadKey = loadKey
+                    btnLoad.isEnabled = !isJoining
+                    btnLoad.text = txt
+                    btnLoad.background = makeBg("#059669", "#10B981")
+                    btnLoad.setTextColor(Color.WHITE)
+                }
+            }
+        } else {
+            val loadKey = "empty"
+            if (loadKey != lastLoadKey) {
+                lastLoadKey = loadKey
                 btnLoad.isEnabled = false
                 btnLoad.text = "Load"
                 btnLoad.background = makeBg("#182236", "#334155")
                 btnLoad.setTextColor(Color.parseColor("#64748B"))
-            } else {
-                val mm = remSec / 60
-                val ss = remSec % 60
-                btnLoad.isEnabled = !isJoining
-                btnLoad.text = String.format("%02d:%02d", mm, ss)
-                btnLoad.background = makeBg("#059669", "#10B981")
-                btnLoad.setTextColor(Color.WHITE)
             }
-        } else {
-            btnLoad.isEnabled = false
-            btnLoad.text = "Load"
-            btnLoad.background = makeBg("#182236", "#334155")
-            btnLoad.setTextColor(Color.parseColor("#64748B"))
         }
     }
 
