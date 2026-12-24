@@ -12,12 +12,14 @@ import android.text.InputType
 import android.view.Gravity
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 
 class MainActivity : Activity() {
 
@@ -27,6 +29,12 @@ class MainActivity : Activity() {
     private lateinit var spnPages: Spinner
     private lateinit var spnSort: Spinner
     private lateinit var txtPermStatus: TextView
+
+    private lateinit var chkDiscordEnabled: CheckBox
+    private lateinit var chkDiscordAutoOpen: CheckBox
+    private lateinit var edtDiscordKeywords: EditText
+    private lateinit var txtDiscordPerm: TextView
+    private lateinit var txtDiscordLogs: TextView
 
     private val sortValues = arrayOf("players_asc", "ping_asc", "players_desc", "default")
     private val sortLabels = arrayOf(
@@ -51,7 +59,7 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(44, 56, 44, 56)
+            setPadding(44, 56, 44, 72)
         }
         scroll.addView(root)
 
@@ -91,7 +99,7 @@ class MainActivity : Activity() {
 
         txtPermStatus = TextView(this).apply {
             textSize = 13f
-            setPadding(0, 4, 0, 16)
+            setPadding(0, 4, 0, 12)
         }
         root.addView(txtPermStatus)
 
@@ -150,21 +158,24 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             background = makeBoxBg("#1E293B", "#475569")
             setOnClickListener {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
                 )
-                startActivity(intent)
             }
         }
-        val permLp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 36 }
-        root.addView(btnPerm, permLp)
+        root.addView(
+            btnPerm,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 32 }
+        )
 
         val btnStart = Button(this).apply {
-            text = "2. บันทึกและเปิดหน้าต่างลอย"
+            text = "2. เปิดแถบลอยและสลับเข้า Roblox"
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = makeBoxBg("#059669", "#10B981")
@@ -178,36 +189,184 @@ class MainActivity : Activity() {
                     ).show()
                     return@setOnClickListener
                 }
-                val svc = Intent(this@MainActivity, OverlayService::class.java)
-                startForegroundService(svc)
-                Toast.makeText(this@MainActivity, "เปิดหน้าต่างลอยแล้ว", Toast.LENGTH_SHORT).show()
+                startForegroundService(Intent(this@MainActivity, OverlayService::class.java))
+                val robloxLaunch = packageManager.getLaunchIntentForPackage("com.roblox.client")
+                if (robloxLaunch != null) {
+                    robloxLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    startActivity(robloxLaunch)
+                } else {
+                    moveTaskToBack(true)
+                }
             }
         }
-        val startLp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 20 }
-        root.addView(btnStart, startLp)
+        root.addView(
+            btnStart,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 18 }
+        )
+
+        // --- Discord Notification Alert Section ---
+        val discordTitle = TextView(this).apply {
+            text = "ดักแจ้งเตือน Discord (ไม่ต้องใช้ Token)"
+            setTextColor(Color.parseColor("#60A5FA"))
+            textSize = 16f
+            setPadding(0, 44, 0, 8)
+        }
+        root.addView(discordTitle)
+
+        txtDiscordPerm = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, 10)
+        }
+        root.addView(txtDiscordPerm)
+
+        chkDiscordEnabled = CheckBox(this).apply {
+            text = "เปิดดักแจ้งเตือนจากแอป Discord"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            isChecked = prefs.getBoolean("discord_enabled", true)
+        }
+        root.addView(chkDiscordEnabled)
+
+        chkDiscordAutoOpen = CheckBox(this).apply {
+            text = "สั่งเปิด Roblox อัตโนมัติเมื่อตรงเงื่อนไข"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            isChecked = prefs.getBoolean("discord_auto_open", false)
+        }
+        root.addView(chkDiscordAutoOpen)
+
+        addLabel("คำค้นที่ต้องการเตือน (คั่นด้วย , เว้นว่าง = เตือนทั้งหมด)")
+        edtDiscordKeywords = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            hint = "Butterfly Bloom, Slick Rick, Admin Abuse"
+            setText(prefs.getString("discord_keywords", "Butterfly Bloom, Slick Rick, Admin Abuse"))
+            styleInput(this)
+        }
+        root.addView(edtDiscordKeywords)
+
+        val btnNotifAccess = Button(this).apply {
+            text = "3. เปิดสิทธิ์เข้าถึงการแจ้งเตือน (Notification Access)"
+            setTextColor(Color.WHITE)
+            background = makeBoxBg("#1D4ED8", "#3B82F6")
+            setOnClickListener {
+                saveSettings()
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+        }
+        root.addView(
+            btnNotifAccess,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 20 }
+        )
+
+        val btnSaveDiscord = Button(this).apply {
+            text = "บันทึกคำค้น Discord"
+            setTextColor(Color.WHITE)
+            background = makeBoxBg("#1E293B", "#475569")
+            setOnClickListener {
+                saveSettings()
+                refreshStatusAndLogs()
+                Toast.makeText(this@MainActivity, "บันทึกคำค้นแล้ว", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(
+            btnSaveDiscord,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 14 }
+        )
+
+        addLabel("ข้อความ Discord ล่าสุดที่ดักได้ (5 รายการ)")
+        txtDiscordLogs = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 11.5f
+            setPadding(22, 18, 22, 18)
+            background = makeBoxBg("#0F172A", "#334155")
+        }
+        root.addView(txtDiscordLogs)
+
+        val logBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 12, 0, 0)
+        }
+        val btnRefreshLog = Button(this).apply {
+            text = "รีเฟรชรายการ"
+            setTextColor(Color.WHITE)
+            background = makeBoxBg("#1E293B", "#475569")
+            setOnClickListener { refreshStatusAndLogs() }
+        }
+        val btnClearLog = Button(this).apply {
+            text = "ล้างรายการ"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            background = makeBoxBg("#1E293B", "#475569")
+            setOnClickListener {
+                getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+                    .edit().putString("discord_logs", "[]").apply()
+                refreshStatusAndLogs()
+            }
+        }
+        logBtns.addView(
+            btnRefreshLog,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 12 }
+        )
+        logBtns.addView(
+            btnClearLog,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(logBtns)
 
         setContentView(scroll)
-        refreshPermissionStatus()
+        refreshStatusAndLogs()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshPermissionStatus()
+        refreshStatusAndLogs()
     }
 
-    private fun refreshPermissionStatus() {
-        val granted = Settings.canDrawOverlays(this)
-        txtPermStatus.text = if (granted) {
-            "สถานะสิทธิ์หน้าต่างลอย: อนุญาตแล้ว"
+    private fun isNotificationAccessGranted(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        return enabled.contains(packageName)
+    }
+
+    private fun refreshStatusAndLogs() {
+        val overlayOk = Settings.canDrawOverlays(this)
+        txtPermStatus.text = if (overlayOk) {
+            "สิทธิ์หน้าต่างลอย: อนุญาตแล้ว"
         } else {
-            "สถานะสิทธิ์หน้าต่างลอย: ยังไม่ได้อนุญาต (กดปุ่ม 1 ก่อน)"
+            "สิทธิ์หน้าต่างลอย: ยังไม่ได้อนุญาต (กดปุ่ม 1)"
         }
-        txtPermStatus.setTextColor(
-            Color.parseColor(if (granted) "#34D399" else "#FBBF24")
-        )
+        txtPermStatus.setTextColor(Color.parseColor(if (overlayOk) "#34D399" else "#FBBF24"))
+
+        val notifOk = isNotificationAccessGranted()
+        txtDiscordPerm.text = if (notifOk) {
+            "สิทธิ์อ่านแจ้งเตือน Discord: อนุญาตแล้ว"
+        } else {
+            "สิทธิ์อ่านแจ้งเตือน Discord: ยังไม่ได้อนุญาต (กดปุ่ม 3)"
+        }
+        txtDiscordPerm.setTextColor(Color.parseColor(if (notifOk) "#34D399" else "#FBBF24"))
+
+        val rawLogs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+            .getString("discord_logs", "[]") ?: "[]"
+        val arr = try {
+            JSONArray(rawLogs)
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        if (arr.length() == 0) {
+            txtDiscordLogs.text = "ยังไม่มีข้อความ Discord เข้ามา\n(ลองให้แจ้งเตือนเด้ง 1 ครั้งแล้วกดรีเฟรช)"
+        } else {
+            val sb = StringBuilder()
+            for (i in 0 until arr.length()) {
+                if (i > 0) sb.append("\n\n")
+                sb.append(arr.optString(i))
+            }
+            txtDiscordLogs.text = sb.toString()
+        }
     }
 
     private fun saveSettings() {
@@ -217,6 +376,7 @@ class MainActivity : Activity() {
         val maxPing = edtMaxPing.text.toString().toIntOrNull()?.coerceIn(10, 2000) ?: 100
         val maxPages = (spnPages.selectedItemPosition + 1).coerceIn(1, 7)
         val sortMode = sortValues.getOrElse(spnSort.selectedItemPosition) { "players_asc" }
+        val keywords = edtDiscordKeywords.text.toString().replace("\r", "").replace("\n", "").trim()
 
         getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
             .putString("placeId", cleanPlace)
@@ -224,6 +384,9 @@ class MainActivity : Activity() {
             .putInt("maxPing", maxPing)
             .putInt("maxPages", maxPages)
             .putString("sortMode", sortMode)
+            .putBoolean("discord_enabled", chkDiscordEnabled.isChecked)
+            .putBoolean("discord_auto_open", chkDiscordAutoOpen.isChecked)
+            .putString("discord_keywords", keywords)
             .apply()
     }
 }
