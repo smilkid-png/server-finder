@@ -43,7 +43,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class OverlayService : Service() {
@@ -72,9 +72,11 @@ class OverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var overlayRoot: FrameLayout
     private lateinit var expandedBox: LinearLayout
+    private lateinit var miniContainer: LinearLayout
     private lateinit var miniBar: LinearLayout
     private lateinit var miniBubble: Button
     private lateinit var miniBtnNext: Button
+    private lateinit var miniLblAlertPreview: TextView
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     private lateinit var btnScan: Button
@@ -86,9 +88,10 @@ class OverlayService : Service() {
     private lateinit var btnMin: Button
     private lateinit var btnClose: Button
     private lateinit var lblStatus: TextView
+    private lateinit var lblAlertPreview: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scanCancelFlag = AtomicBoolean(false)
+    private val scanGeneration = AtomicInteger(0)
 
     // topQueue holds Top-2 per page ordered LAST scanned page first
     private val topQueue = mutableListOf<String>()
@@ -114,6 +117,9 @@ class OverlayService : Service() {
     private var lastBackKey = ""
     private var lastNextKey = ""
     private var lastLoadKey = ""
+    private var lastAlertStyleKey = ""
+    private var lastAlertTextKey = ""
+    private var lastAlertVisKey = ""
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -155,7 +161,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
-        scanCancelFlag.set(true)
+        scanGeneration.incrementAndGet()
         mainHandler.removeCallbacks(tickRunnable)
         if (::overlayRoot.isInitialized) {
             try {
@@ -202,19 +208,18 @@ class OverlayService : Service() {
                     updateButtonsState()
                     if (finalReady) {
                         launchRobloxServer(jobId, targetPlace, fromSaved = false, fromBack = false)
+                        // สแกนต่อเบื้องหลังทันทีเพื่อให้คิวถัดไป (Top2 หน้าท้าย + ห้องที่เหลือ) พร้อมกด ▶ ต่อได้
+                        startServerScan(autoJoinAfter = false, autoRescanLeft = 0)
                     } else {
-                        startServerScan(autoJoinAfter = true)
+                        startServerScan(autoJoinAfter = true, autoRescanLeft = 2)
                     }
                 }
             }.start()
             return
         }
 
-        if (isScanning) {
-            scanCancelFlag.set(true)
-            isScanning = false
-        }
-        startServerScan(autoJoinAfter = true)
+        // ยกเลิกสแกนเดิมอย่างปลอดภัยด้วย scanGeneration แล้วเริ่มสแกนใหม่พร้อมต่อคิวเข้าเกมอัตโนมัติ
+        startServerScan(autoJoinAfter = true, autoRescanLeft = 2)
     }
 
     private fun startOverlayForeground() {
@@ -358,11 +363,16 @@ class OverlayService : Service() {
 
         overlayRoot = FrameLayout(this)
 
-        // --- Collapsed Mini Bar: [EH] [▶] ---
+        // --- Collapsed Mini Container: [EH] [▶] + optional keyword preview pill below ---
+        miniContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            visibility = View.GONE
+        }
+
         miniBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
         }
 
         miniBubble = Button(this).apply {
@@ -438,6 +448,24 @@ class OverlayService : Service() {
         miniBar.addView(miniBubble)
         miniBar.addView(miniBtnNext)
 
+        miniLblAlertPreview = TextView(this).apply {
+            textSize = 9.5f
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = px(180)
+            setPadding(px(7), px(2), px(7), px(2))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = px(3)
+            }
+        }
+
+        miniContainer.addView(miniBar)
+        miniContainer.addView(miniLblAlertPreview)
+
         // --- Expanded Control Bar ---
         expandedBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -508,6 +536,21 @@ class OverlayService : Service() {
         }
         expandedBox.addView(lblStatus)
 
+        lblAlertPreview = TextView(this).apply {
+            textSize = 10f
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(px(7), px(2), px(7), px(2))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = px(3)
+            }
+        }
+        expandedBox.addView(lblAlertPreview)
+
         btnScan.setOnClickListener { toggleScan() }
         btnBack.setOnClickListener { invokeBackServer() }
         btnNext.setOnClickListener { invokeNextQueuedServer() }
@@ -546,7 +589,7 @@ class OverlayService : Service() {
         }
 
         overlayRoot.addView(expandedBox)
-        overlayRoot.addView(miniBar)
+        overlayRoot.addView(miniContainer)
         windowManager.addView(overlayRoot, layoutParams)
         updateButtonsState()
     }
@@ -554,7 +597,7 @@ class OverlayService : Service() {
     private fun setCollapsed(collapse: Boolean) {
         isCollapsed = collapse
         expandedBox.visibility = if (collapse) View.GONE else View.VISIBLE
-        miniBar.visibility = if (collapse) View.VISIBLE else View.GONE
+        miniContainer.visibility = if (collapse) View.VISIBLE else View.GONE
         try {
             windowManager.updateViewLayout(overlayRoot, layoutParams)
         } catch (_: Exception) {
@@ -573,22 +616,21 @@ class OverlayService : Service() {
 
     private fun toggleScan() {
         if (isScanning) {
-            scanCancelFlag.set(true)
+            scanGeneration.incrementAndGet()
             isScanning = false
             setStatus("หยุดสแกนแล้ว · คงเหลือ ${allQueue.size} ห้อง")
             updateButtonsState()
             return
         }
-        startServerScan(autoJoinAfter = false)
+        startServerScan(autoJoinAfter = false, autoRescanLeft = 0)
     }
 
-    private fun startServerScan(autoJoinAfter: Boolean = false) {
-        if (isScanning) return
+    private fun startServerScan(autoJoinAfter: Boolean = false, autoRescanLeft: Int = 0) {
+        val myGen = scanGeneration.incrementAndGet()
         val (placeId, cookie, rest) = getCfg()
         val (maxPing, maxPages, sortMode) = rest
         val apiSort = if (sortMode == "players_desc") "Desc" else "Asc"
 
-        scanCancelFlag.set(false)
         isScanning = true
         topQueue.clear()
         allQueue.clear()
@@ -606,11 +648,11 @@ class OverlayService : Service() {
 
             try {
                 for (page in 1..maxPages) {
-                    if (scanCancelFlag.get()) break
+                    if (scanGeneration.get() != myGen) return@Thread
 
                     var pageJson: JSONObject? = null
                     var attempt = 0
-                    while (attempt < 4 && !scanCancelFlag.get()) {
+                    while (attempt < 4 && scanGeneration.get() == myGen) {
                         attempt++
                         val sb = StringBuilder("https://games.roblox.com/v1/games/")
                             .append(placeId)
@@ -638,14 +680,22 @@ class OverlayService : Service() {
                             val retrySec = conn.getHeaderField("retry-after")?.toIntOrNull()?.coerceIn(1, 15)
                                 ?: (1 shl attempt)
                             conn.disconnect()
-                            mainHandler.post { setStatus("ติด 429 (หน้า $page) รอ ${retrySec}วิ...") }
+                            mainHandler.post {
+                                if (scanGeneration.get() == myGen) {
+                                    setStatus("ติด 429 (หน้า $page) รอ ${retrySec}วิ...")
+                                }
+                            }
                             Thread.sleep(retrySec * 1000L)
                             continue
                         }
 
                         if (code !in 200..299) {
                             conn.disconnect()
-                            mainHandler.post { setStatus("API ตอบ HTTP $code") }
+                            mainHandler.post {
+                                if (scanGeneration.get() == myGen) {
+                                    setStatus("API ตอบ HTTP $code")
+                                }
+                            }
                             break
                         }
 
@@ -655,7 +705,7 @@ class OverlayService : Service() {
                         break
                     }
 
-                    if (pageJson == null || scanCancelFlag.get()) break
+                    if (pageJson == null || scanGeneration.get() != myGen) break
 
                     val arr = pageJson.optJSONArray("data") ?: JSONArray()
                     val nowSec = System.currentTimeMillis() / 1000L
@@ -706,11 +756,14 @@ class OverlayService : Service() {
                         ""
                     }
 
+                    val snapshotTop = reversedTop2.toList()
+                    val snapshotAll = sortedTotal.map { it.id }
                     mainHandler.post {
+                        if (scanGeneration.get() != myGen) return@post
                         topQueue.clear()
-                        topQueue.addAll(reversedTop2.filter { !dismissedIds.contains(it) })
+                        topQueue.addAll(snapshotTop.filter { !dismissedIds.contains(it) })
                         allQueue.clear()
-                        allQueue.addAll(sortedTotal.map { it.id }.filter { !dismissedIds.contains(it) })
+                        allQueue.addAll(snapshotAll.filter { !dismissedIds.contains(it) })
                         updateButtonsState()
                         setStatus("หน้า $page/$maxPages · พบ ${allQueue.size} ห้อง (Top2 หน้าท้ายก่อน: ${topQueue.size})")
                     }
@@ -719,18 +772,22 @@ class OverlayService : Service() {
                     cursor = nextCursor
                 }
             } catch (e: Exception) {
-                mainHandler.post { setStatus("สแกนผิดพลาด: ${e.message ?: "Network"}") }
-            } finally {
-                val cancelled = scanCancelFlag.get()
                 mainHandler.post {
+                    if (scanGeneration.get() == myGen) {
+                        setStatus("สแกนผิดพลาด: ${e.message ?: "Network"}")
+                    }
+                }
+            } finally {
+                mainHandler.post {
+                    if (scanGeneration.get() != myGen) return@post
                     isScanning = false
                     updateButtonsState()
                     if (allQueue.isEmpty()) {
                         setStatus("ไม่พบห้องที่ผ่านเกณฑ์ (Ping <= $maxPing)")
                     } else {
                         setStatus("สแกนเสร็จ · หน้าท้ายขึ้นก่อน (Top2: ${topQueue.size}, ทั้งหมด: ${allQueue.size})")
-                        if (autoJoinAfter && !cancelled && !isJoining) {
-                            joinWithPrecheck(getCandidateIds())
+                        if (autoJoinAfter && !isJoining) {
+                            joinWithPrecheck(getCandidateIds(), autoJoinAfter = true, autoRescanLeft = autoRescanLeft)
                         }
                     }
                 }
@@ -884,10 +941,20 @@ class OverlayService : Service() {
         joinWithPrecheck(candidates)
     }
 
-    private fun joinWithPrecheck(candidates: List<String>) {
+    private fun joinWithPrecheck(
+        candidates: List<String>,
+        autoJoinAfter: Boolean = false,
+        autoRescanLeft: Int = 0
+    ) {
         if (isJoining) return
         if (candidates.isEmpty()) {
-            if (!isScanning) startServerScan(autoJoinAfter = false)
+            if (!isScanning) {
+                val nextAuto = autoJoinAfter && autoRescanLeft > 0
+                startServerScan(
+                    autoJoinAfter = nextAuto,
+                    autoRescanLeft = if (nextAuto) autoRescanLeft - 1 else 0
+                )
+            }
             return
         }
 
@@ -902,12 +969,13 @@ class OverlayService : Service() {
             var skippedRemovedCount = 0
             var lastUnknownDetail = ""
             try {
-                val maxCheck = minOf(15, candidates.size)
+                // เช็กต่อเนื่องได้สูงสุด 40 ห้อง (จาก Top2 หน้าท้าย + ห้องที่เหลือทั้งหมด) เพื่อให้ต่อคิวข้ามห้องเต็ม/คิวได้จริง
+                val maxCheck = minOf(40, candidates.size)
                 for (i in 0 until maxCheck) {
                     val cid = candidates[i]
                     val shortId = cid.take(8)
                     if (cookie.isNotBlank()) {
-                        mainHandler.post { setStatus("ตรวจสถานะห้อง $shortId...") }
+                        mainHandler.post { setStatus("ตรวจสถานะห้อง $shortId (${i + 1}/$maxCheck)...") }
                         val chk = testServerJoinable(placeId, cid, cookie)
                         if (chk.kind == "Queued" || chk.kind == "Dead") {
                             skippedRemovedCount++
@@ -950,8 +1018,15 @@ class OverlayService : Service() {
                     isJoining = false
                     updateButtonsState()
                     if (finalNeedRescan && !isScanning) {
-                        setStatus("ห้องในรายการไม่ว่างแล้ว · กำลังสแกนใหม่...")
-                        startServerScan(autoJoinAfter = false)
+                        val nextAuto = autoJoinAfter && autoRescanLeft > 0
+                        setStatus(
+                            if (nextAuto) "ห้องชุดนี้ไม่ว่างแล้ว · สแกนใหม่เพื่อเข้าต่ออัตโนมัติ..."
+                            else "ห้องในรายการไม่ว่างแล้ว · กำลังสแกนใหม่..."
+                        )
+                        startServerScan(
+                            autoJoinAfter = nextAuto,
+                            autoRescanLeft = if (nextAuto) autoRescanLeft - 1 else 0
+                        )
                     } else if (finalChosen == null && finalUnknownCount > 0) {
                         setStatus("ไม่พบห้องที่ยืนยันพร้อมเข้า ($finalUnknownDetail) · เก็บรายการเดิมไว้")
                     }
@@ -1136,10 +1211,55 @@ class OverlayService : Service() {
         val prefs = getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
         val alertUntilMs = prefs.getLong(DiscordAlertService.PREF_ALERT_UNTIL_MS, 0L)
         val alertImportant = prefs.getBoolean(DiscordAlertService.PREF_ALERT_IMPORTANT, false)
+        val alertKeyword = prefs.getString(DiscordAlertService.PREF_ALERT_KEYWORD, "").orEmpty().trim()
+        val alertActive = nowMs < alertUntilMs
         val alertColorMode = when {
-            nowMs < alertUntilMs && alertImportant -> "gold"
-            nowMs < alertUntilMs -> "purple"
+            alertActive && alertImportant -> "gold"
+            alertActive -> "purple"
             else -> "none"
+        }
+
+        val showPreview = alertActive && alertKeyword.isNotEmpty()
+        val alertVisKey = "$showPreview"
+        if (alertVisKey != lastAlertVisKey) {
+            lastAlertVisKey = alertVisKey
+            val vis = if (showPreview) View.VISIBLE else View.GONE
+            lblAlertPreview.visibility = vis
+            miniLblAlertPreview.visibility = vis
+            try {
+                windowManager.updateViewLayout(overlayRoot, layoutParams)
+            } catch (_: Exception) {
+            }
+        }
+        if (showPreview) {
+            val styleKey = alertColorMode
+            if (styleKey != lastAlertStyleKey) {
+                lastAlertStyleKey = styleKey
+                if (alertColorMode == "gold") {
+                    lblAlertPreview.background = makeBg("#FACC15", "#FEF08A", 6f)
+                    lblAlertPreview.setTextColor(Color.parseColor("#111827"))
+                    miniLblAlertPreview.background = makeBg("#E6FACC15", "#FEF08A", 8f)
+                    miniLblAlertPreview.setTextColor(Color.parseColor("#111827"))
+                } else {
+                    lblAlertPreview.background = makeBg("#A855F7", "#E9D5FF", 6f)
+                    lblAlertPreview.setTextColor(Color.WHITE)
+                    miniLblAlertPreview.background = makeBg("#E6A855F7", "#E9D5FF", 8f)
+                    miniLblAlertPreview.setTextColor(Color.WHITE)
+                }
+            }
+            val remSec = ((alertUntilMs - nowMs) / 1000L).coerceAtLeast(0L).toInt()
+            val mm = remSec / 60
+            val ss = remSec % 60
+            val prefix = if (alertImportant) "★" else "●"
+            val previewTxt = String.format("%s %s · %02d:%02d", prefix, alertKeyword, mm, ss)
+            if (previewTxt != lastAlertTextKey) {
+                lastAlertTextKey = previewTxt
+                lblAlertPreview.text = previewTxt
+                miniLblAlertPreview.text = previewTxt
+            }
+        } else {
+            lastAlertStyleKey = ""
+            lastAlertTextKey = ""
         }
 
         val scanKey = "$isScanning"
