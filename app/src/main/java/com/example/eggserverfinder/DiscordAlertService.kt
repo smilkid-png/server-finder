@@ -5,11 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,6 +25,12 @@ class DiscordAlertService : NotificationListenerService() {
     private val placeRegex = Regex("(?:placeId=|/games/)(\\d{5,20})", RegexOption.IGNORE_CASE)
     private var lastAlertSig: String = ""
     private var lastAlertAtMs: Long = 0L
+    private var mediaPlayer: MediaPlayer? = null
+
+    override fun onDestroy() {
+        stopAlertSound()
+        super.onDestroy()
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName != "com.discord") return
@@ -45,25 +56,25 @@ class DiscordAlertService : NotificationListenerService() {
         val combined = listOf(title, subText, body).filter { it.isNotBlank() }.joinToString(" | ")
         if (combined.isBlank()) return
 
-        // Save latest 5 Discord notifications for inspection in MainActivity
         saveRecentLog(combined)
 
-        // Keyword matching (empty keyword box = match all Discord notifications)
-        val rawKeywords = prefs.getString("discord_keywords", "Butterfly Bloom, Slick Rick, Admin Abuse") ?: ""
-        val keywords = rawKeywords.split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-
+        val rules = loadKeywordRules(prefs)
         val combinedLower = combined.lowercase(Locale.getDefault())
-        val matchedKeyword = if (keywords.isEmpty()) {
-            "ทั้งหมด"
-        } else {
-            keywords.firstOrNull { combinedLower.contains(it.lowercase(Locale.getDefault())) }
-        } ?: return
 
-        // Deduplicate rapid repeats from grouped Discord updates (10s window)
+        // Prefer important keyword match over normal keyword match
+        val matchedRule: Pair<String, Boolean>? = if (rules.isEmpty()) {
+            Pair("ทั้งหมด", false)
+        } else {
+            val impMatch = rules.firstOrNull { it.second && combinedLower.contains(it.first.lowercase(Locale.getDefault())) }
+            impMatch ?: rules.firstOrNull { !it.second && combinedLower.contains(it.first.lowercase(Locale.getDefault())) }
+        }
+        if (matchedRule == null) return
+
+        val matchedWord = matchedRule.first
+        val isImportant = matchedRule.second
+
         val nowMs = System.currentTimeMillis()
-        val sig = "$matchedKeyword|$body".take(120)
+        val sig = "$matchedWord|$isImportant|$body".take(120)
         if (sig == lastAlertSig && (nowMs - lastAlertAtMs) < 10_000L) return
         lastAlertSig = sig
         lastAlertAtMs = nowMs
@@ -75,20 +86,119 @@ class DiscordAlertService : NotificationListenerService() {
         val deepLink = if (!foundJobId.isNullOrBlank()) {
             Uri.parse("roblox://experiences/start?placeId=$foundPlace&gameInstanceId=$foundJobId")
         } else {
-            Uri.parse("roblox://experiences/start?placeId=$foundPlace")
+            Uri.parse("roblox://experiences/start?placeId=$defaultPlace")
         }
 
-        showEggAlertNotification(matchedKeyword, combined, deepLink, !foundJobId.isNullOrBlank())
+        showEggAlertNotification(matchedWord, isImportant, combined, deepLink, !foundJobId.isNullOrBlank())
 
-        if (prefs.getBoolean("discord_auto_open", false)) {
-            try {
-                val launch = Intent(Intent.ACTION_VIEW, deepLink).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (isImportant) {
+            playAlertSoundThreeTimes()
+            // Trigger OverlayService to scan & auto-join immediately
+            if (Settings.canDrawOverlays(this)) {
+                val trig = Intent(this, OverlayService::class.java).apply {
+                    action = "ACTION_IMPORTANT_TRIGGER"
+                    putExtra("keyword", matchedWord)
+                    putExtra("jobId", foundJobId ?: "")
+                    putExtra("placeId", foundPlace)
                 }
-                startActivity(launch)
+                try {
+                    startForegroundService(trig)
+                } catch (_: Exception) {
+                }
+            }
+        } else if (prefs.getBoolean("discord_auto_open", false)) {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, deepLink).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun loadKeywordRules(prefs: android.content.SharedPreferences): List<Pair<String, Boolean>> {
+        val v2 = prefs.getString("discord_keywords_v2", null)
+        if (v2 != null) {
+            val out = mutableListOf<Pair<String, Boolean>>()
+            try {
+                val arr = JSONArray(v2)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val w = o.optString("word", "").trim()
+                    if (w.isNotEmpty()) out.add(Pair(w, o.optBoolean("important", false)))
+                }
+            } catch (_: Exception) {
+            }
+            return out
+        }
+
+        // One-time fallback from legacy comma-separated string
+        val legacy = prefs.getString("discord_keywords", "Butterfly Bloom, Slick Rick, Admin Abuse") ?: ""
+        return legacy.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { Pair(it, false) }
+    }
+
+    private fun playAlertSoundThreeTimes() {
+        stopAlertSound()
+        try {
+            val mp = MediaPlayer()
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            mp.setAudioAttributes(attrs)
+
+            val rawResId = resources.getIdentifier("alert_sound", "raw", packageName)
+            if (rawResId != 0) {
+                val afd = resources.openRawResourceFd(rawResId)
+                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+            } else {
+                val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                mp.setDataSource(this, fallbackUri)
+            }
+
+            var playsLeft = 3
+            mp.setOnCompletionListener { player ->
+                playsLeft--
+                if (playsLeft > 0) {
+                    try {
+                        player.seekTo(0)
+                        player.start()
+                    } catch (_: Exception) {
+                        stopAlertSound()
+                    }
+                } else {
+                    stopAlertSound()
+                }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                stopAlertSound()
+                true
+            }
+            mp.prepare()
+            mp.start()
+            mediaPlayer = mp
+        } catch (_: Exception) {
+            stopAlertSound()
+        }
+    }
+
+    private fun stopAlertSound() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
     }
 
     private fun saveRecentLog(entry: String) {
@@ -114,19 +224,24 @@ class DiscordAlertService : NotificationListenerService() {
 
     private fun showEggAlertNotification(
         matchedKeyword: String,
+        isImportant: Boolean,
         message: String,
         deepLink: Uri,
         hasJobId: Boolean
     ) {
-        val channelId = "egghopper_discord_alert_ch"
+        val channelId = if (isImportant) "egghopper_discord_important_ch" else "egghopper_discord_alert_ch"
+        val channelName = if (isImportant) "EggHopper Important Alerts" else "EggHopper Discord Alerts"
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 channelId,
-                "EggHopper Discord Alerts",
+                channelName,
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 enableVibration(true)
+                if (isImportant) {
+                    setSound(null, null) // Sound handled by MediaPlayer (loops 3x)
+                }
             }
             nm.createNotificationChannel(ch)
         }
@@ -141,10 +256,10 @@ class DiscordAlertService : NotificationListenerService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (hasJobId) {
-            "พบตรงเงื่อนไข: $matchedKeyword (มีห้อง!)"
-        } else {
-            "พบตรงเงื่อนไข: $matchedKeyword"
+        val title = when {
+            isImportant -> "★ คีย์เวิร์ดสำคัญ: $matchedKeyword (กำลังสแกนเข้าเกม)"
+            hasJobId -> "พบตรงเงื่อนไข: $matchedKeyword (มีห้อง!)"
+            else -> "พบตรงเงื่อนไข: $matchedKeyword"
         }
 
         val notif = Notification.Builder(this, channelId)
@@ -156,6 +271,6 @@ class DiscordAlertService : NotificationListenerService() {
             .setAutoCancel(true)
             .build()
 
-        nm.notify(2001, notif)
+        nm.notify(if (isImportant) 2002 else 2001, notif)
     }
 }
