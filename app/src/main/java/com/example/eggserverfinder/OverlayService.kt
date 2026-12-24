@@ -9,8 +9,13 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -26,6 +31,8 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
@@ -75,7 +82,7 @@ class OverlayService : Service() {
     private lateinit var btnNext: Button
     private lateinit var btnSave: Button
     private lateinit var btnLoad: Button
-    private lateinit var btnMove: Button
+    private lateinit var btnMove: ImageButton
     private lateinit var btnMin: Button
     private lateinit var btnClose: Button
     private lateinit var lblStatus: TextView
@@ -138,6 +145,9 @@ class OverlayService : Service() {
                 val kw = intent.getStringExtra("keyword").orEmpty()
                 val jobId = intent.getStringExtra("jobId").orEmpty()
                 val placeId = intent.getStringExtra("placeId").orEmpty()
+                if (::expandedBox.isInitialized) {
+                    updateButtonsState()
+                }
                 handleImportantKeywordTrigger(kw, jobId, placeId)
             }
         }
@@ -248,6 +258,82 @@ class OverlayService : Service() {
             setColor(Color.parseColor(bgHex))
             setStroke(2, Color.parseColor(borderHex))
             cornerRadius = radius
+        }
+    }
+
+    private fun createMoveArrowDrawable(color: Int): Drawable {
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                style = Paint.Style.FILL
+            }
+            private val path = Path()
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) * 0.45f).coerceAtLeast(4f)
+                val head = r * 0.38f
+                val shaftEnd = r - head * 0.55f
+                paint.strokeWidth = (r * 0.16f).coerceAtLeast(1.8f)
+
+                // Horizontal & vertical cross shafts
+                canvas.drawLine(cx - shaftEnd, cy, cx + shaftEnd, cy, paint)
+                canvas.drawLine(cx, cy - shaftEnd, cx, cy + shaftEnd, paint)
+
+                // Up arrow
+                path.reset()
+                path.moveTo(cx, cy - r)
+                path.lineTo(cx - head * 0.7f, cy - r + head)
+                path.lineTo(cx + head * 0.7f, cy - r + head)
+                path.close()
+                canvas.drawPath(path, headPaint)
+
+                // Down arrow
+                path.reset()
+                path.moveTo(cx, cy + r)
+                path.lineTo(cx - head * 0.7f, cy + r - head)
+                path.lineTo(cx + head * 0.7f, cy + r - head)
+                path.close()
+                canvas.drawPath(path, headPaint)
+
+                // Left arrow
+                path.reset()
+                path.moveTo(cx - r, cy)
+                path.lineTo(cx - r + head, cy - head * 0.7f)
+                path.lineTo(cx - r + head, cy + head * 0.7f)
+                path.close()
+                canvas.drawPath(path, headPaint)
+
+                // Right arrow
+                path.reset()
+                path.moveTo(cx + r, cy)
+                path.lineTo(cx + r - head, cy - head * 0.7f)
+                path.lineTo(cx + r - head, cy + head * 0.7f)
+                path.close()
+                canvas.drawPath(path, headPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                paint.alpha = alpha
+                headPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                paint.colorFilter = colorFilter
+                headPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 
@@ -387,7 +473,16 @@ class OverlayService : Service() {
         btnNext = makeBtn("▶", 36, "#182236", "#334155")
         btnSave = makeBtn("Save", 40, "#2563EB", "#3B82F6")
         btnLoad = makeBtn("Load", 56, "#182236", "#334155")
-        btnMove = makeBtn("ย้าย", 34, "#182236", "#475569")
+        btnMove = ImageButton(this).apply {
+            contentDescription = "ย้ายตำแหน่ง"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setImageDrawable(createMoveArrowDrawable(Color.parseColor("#E2E8F0")))
+            setPadding(px(6), px(5), px(6), px(5))
+            background = makeBg("#182236", "#475569")
+            layoutParams = LinearLayout.LayoutParams(px(32), px(30)).apply {
+                rightMargin = px(3)
+            }
+        }
         btnMin = makeBtn("_", 28, "#182236", "#475569")
         btnClose = makeBtn("X", 28, "#182236", "#475569").apply {
             (layoutParams as LinearLayout.LayoutParams).rightMargin = 0
@@ -467,7 +562,7 @@ class OverlayService : Service() {
     }
 
     private fun getCfg(): Triple<String, String, Triple<Int, Int, String>> {
-        val p = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+        val p = getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
         val placeId = p.getString("placeId", "107778070777162") ?: "107778070777162"
         val cookie = p.getString("cookie", "") ?: ""
         val maxPing = p.getInt("maxPing", 100)
@@ -1038,6 +1133,14 @@ class OverlayService : Service() {
 
     private fun updateButtonsState() {
         val nowMs = System.currentTimeMillis()
+        val prefs = getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
+        val alertUntilMs = prefs.getLong(DiscordAlertService.PREF_ALERT_UNTIL_MS, 0L)
+        val alertImportant = prefs.getBoolean(DiscordAlertService.PREF_ALERT_IMPORTANT, false)
+        val alertColorMode = when {
+            nowMs < alertUntilMs && alertImportant -> "gold"
+            nowMs < alertUntilMs -> "purple"
+            else -> "none"
+        }
 
         val scanKey = "$isScanning"
         if (scanKey != lastScanKey) {
@@ -1059,21 +1162,38 @@ class OverlayService : Service() {
 
         val hasNext = getCandidateIds().isNotEmpty()
         val canNext = hasNext && !isJoining && nowMs >= nextReadyAtMs
-        val nextKey = "$canNext|$isScanning"
+        val nextKey = "$canNext|$isScanning|$alertColorMode"
         if (nextKey != lastNextKey) {
             lastNextKey = nextKey
             btnNext.isEnabled = canNext
-            btnNext.background = if (canNext) makeBg("#059669", "#10B981") else makeBg("#182236", "#334155")
-            btnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
-
             miniBtnNext.isEnabled = canNext
-            miniBtnNext.background = if (canNext) makeBg("#D9059669", "#10B981", 40f) else makeBg("#D9182236", "#334155", 40f)
-            miniBtnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
 
-            miniBubble.background = when {
-                isScanning -> makeBg("#D91E293B", "#3B82F6", 40f)
-                canNext -> makeBg("#D9064E3B", "#10B981", 40f)
-                else -> makeBg("#D90F172A", "#64748B", 40f)
+            when (alertColorMode) {
+                "gold" -> {
+                    btnNext.background = makeBg("#FACC15", "#FEF08A")
+                    btnNext.setTextColor(Color.parseColor("#111827"))
+                    miniBtnNext.background = makeBg("#E6FACC15", "#FEF08A", 40f)
+                    miniBtnNext.setTextColor(Color.parseColor("#111827"))
+                    miniBubble.background = makeBg("#D9422006", "#FACC15", 40f)
+                }
+                "purple" -> {
+                    btnNext.background = makeBg("#A855F7", "#E9D5FF")
+                    btnNext.setTextColor(Color.WHITE)
+                    miniBtnNext.background = makeBg("#E6A855F7", "#E9D5FF", 40f)
+                    miniBtnNext.setTextColor(Color.WHITE)
+                    miniBubble.background = makeBg("#D93B0764", "#C084FC", 40f)
+                }
+                else -> {
+                    btnNext.background = if (canNext) makeBg("#059669", "#10B981") else makeBg("#182236", "#334155")
+                    btnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
+                    miniBtnNext.background = if (canNext) makeBg("#D9059669", "#10B981", 40f) else makeBg("#D9182236", "#334155", 40f)
+                    miniBtnNext.setTextColor(Color.parseColor(if (canNext) "#FFFFFF" else "#64748B"))
+                    miniBubble.background = when {
+                        isScanning -> makeBg("#D91E293B", "#3B82F6", 40f)
+                        canNext -> makeBg("#D9064E3B", "#10B981", 40f)
+                        else -> makeBg("#D90F172A", "#64748B", 40f)
+                    }
+                }
             }
         }
 
@@ -1121,7 +1241,7 @@ class OverlayService : Service() {
     }
 
     private fun loadPersistedState() {
-        val p = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+        val p = getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
         val sId = p.getString("savedSlotId", null)
         val sPlace = p.getString("savedSlotPlaceId", "") ?: ""
         val sAt = p.getLong("savedAtMs", 0L)
@@ -1133,7 +1253,7 @@ class OverlayService : Service() {
     }
 
     private fun persistState() {
-        getSharedPreferences("egghopper_prefs", MODE_PRIVATE).edit()
+        getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE).edit()
             .putString("savedSlotId", savedSlotId)
             .putString("savedSlotPlaceId", savedSlotPlaceId)
             .putLong("savedAtMs", savedAtMs)
