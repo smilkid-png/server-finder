@@ -4,17 +4,20 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -25,7 +28,6 @@ class DiscordAlertService : NotificationListenerService() {
     private val placeRegex = Regex("(?:placeId=|/games/)(\\d{5,20})", RegexOption.IGNORE_CASE)
     private var lastAlertSig: String = ""
     private var lastAlertAtMs: Long = 0L
-    private var mediaPlayer: MediaPlayer? = null
 
     override fun onDestroy() {
         stopAlertSound()
@@ -35,7 +37,7 @@ class DiscordAlertService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName != "com.discord") return
 
-        val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         if (!prefs.getBoolean("discord_enabled", true)) return
 
         val extras = sbn.notification.extras ?: return
@@ -92,7 +94,7 @@ class DiscordAlertService : NotificationListenerService() {
         showEggAlertNotification(matchedWord, isImportant, combined, deepLink, !foundJobId.isNullOrBlank())
 
         if (isImportant) {
-            playAlertSoundThreeTimes()
+            playImportantAlertSound(this, loops = 3)
             // Trigger OverlayService to scan & auto-join immediately
             if (Settings.canDrawOverlays(this)) {
                 val trig = Intent(this, OverlayService::class.java).apply {
@@ -118,7 +120,7 @@ class DiscordAlertService : NotificationListenerService() {
         }
     }
 
-    private fun loadKeywordRules(prefs: android.content.SharedPreferences): List<Pair<String, Boolean>> {
+    private fun loadKeywordRules(prefs: SharedPreferences): List<Pair<String, Boolean>> {
         val v2 = prefs.getString("discord_keywords_v2", null)
         if (v2 != null) {
             val out = mutableListOf<Pair<String, Boolean>>()
@@ -142,67 +144,8 @@ class DiscordAlertService : NotificationListenerService() {
             .map { Pair(it, false) }
     }
 
-    private fun playAlertSoundThreeTimes() {
-        stopAlertSound()
-        try {
-            val mp = MediaPlayer()
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-            mp.setAudioAttributes(attrs)
-
-            val rawResId = resources.getIdentifier("alert_sound", "raw", packageName)
-            if (rawResId != 0) {
-                val afd = resources.openRawResourceFd(rawResId)
-                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                afd.close()
-            } else {
-                val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                mp.setDataSource(this, fallbackUri)
-            }
-
-            var playsLeft = 3
-            mp.setOnCompletionListener { player ->
-                playsLeft--
-                if (playsLeft > 0) {
-                    try {
-                        player.seekTo(0)
-                        player.start()
-                    } catch (_: Exception) {
-                        stopAlertSound()
-                    }
-                } else {
-                    stopAlertSound()
-                }
-            }
-            mp.setOnErrorListener { _, _, _ ->
-                stopAlertSound()
-                true
-            }
-            mp.prepare()
-            mp.start()
-            mediaPlayer = mp
-        } catch (_: Exception) {
-            stopAlertSound()
-        }
-    }
-
-    private fun stopAlertSound() {
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
-        mediaPlayer = null
-    }
-
     private fun saveRecentLog(entry: String) {
-        val prefs = getSharedPreferences("egghopper_prefs", MODE_PRIVATE)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val oldJson = prefs.getString("discord_logs", "[]") ?: "[]"
         val arr = try {
             JSONArray(oldJson)
@@ -272,5 +215,113 @@ class DiscordAlertService : NotificationListenerService() {
             .build()
 
         nm.notify(if (isImportant) 2002 else 2001, notif)
+    }
+
+    companion object {
+        const val PREFS_NAME = "egghopper_prefs"
+        const val PREF_ALARM_CAP_PCT = "alert_alarm_max_pct"
+
+        private val soundLock = Any()
+        private var activePlayer: MediaPlayer? = null
+
+        fun playImportantAlertSound(context: Context, loops: Int = 3) {
+            synchronized(soundLock) {
+                stopAlertSoundInternal()
+
+                val appCtx = context.applicationContext
+                val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val capPct = prefs.getInt(PREF_ALARM_CAP_PCT, 60).coerceIn(0, 100)
+                if (capPct == 0) return
+
+                val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM).coerceAtLeast(1)
+                val curVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+                if (curVol <= 0) return
+
+                val curRatio = curVol.toFloat() / maxVol.toFloat()
+                val capRatio = capPct / 100f
+                val playerVol = if (curRatio > capRatio) {
+                    (capRatio / curRatio).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+
+                try {
+                    val mp = MediaPlayer()
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    mp.setAudioAttributes(attrs)
+
+                    try {
+                        mp.setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK)
+                    } catch (_: Exception) {
+                    }
+
+                    val rawResId = appCtx.resources.getIdentifier("alert_sound", "raw", appCtx.packageName)
+                    if (rawResId != 0) {
+                        val afd = appCtx.resources.openRawResourceFd(rawResId)
+                        try {
+                            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                        } finally {
+                            afd.close()
+                        }
+                    } else {
+                        val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                        mp.setDataSource(appCtx, fallbackUri)
+                    }
+
+                    var playsLeft = loops.coerceAtLeast(1)
+                    mp.setOnCompletionListener { player ->
+                        synchronized(soundLock) {
+                            playsLeft--
+                            if (playsLeft > 0 && activePlayer === player) {
+                                try {
+                                    player.seekTo(0)
+                                    player.start()
+                                } catch (_: Exception) {
+                                    stopAlertSoundInternal()
+                                }
+                            } else {
+                                stopAlertSoundInternal()
+                            }
+                        }
+                    }
+                    mp.setOnErrorListener { _, _, _ ->
+                        stopAlertSound()
+                        true
+                    }
+                    mp.prepare()
+                    mp.setVolume(playerVol, playerVol)
+                    mp.start()
+                    activePlayer = mp
+                } catch (_: Exception) {
+                    stopAlertSoundInternal()
+                }
+            }
+        }
+
+        fun stopAlertSound() {
+            synchronized(soundLock) {
+                stopAlertSoundInternal()
+            }
+        }
+
+        private fun stopAlertSoundInternal() {
+            val mp = activePlayer
+            activePlayer = null
+            if (mp != null) {
+                try {
+                    mp.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    mp.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 }
