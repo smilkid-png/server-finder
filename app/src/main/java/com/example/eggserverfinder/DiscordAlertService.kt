@@ -81,8 +81,8 @@ class DiscordAlertService : NotificationListenerService() {
         lastAlertSig = sig
         lastAlertAtMs = nowMs
 
-        // บันทึกสถานะสีปุ่ม ▶ นาน 4 นาที 30 วินาที (สำคัญ=เหลืองทอง, ทั่วไป=ม่วงสว่าง)
-        saveKeywordAlertHighlight(prefs, isImportant)
+        // บันทึกสถานะสีปุ่ม ▶ + ข้อความคีย์เวิร์ด นาน 4 นาที 30 วินาที (สำคัญ=เหลืองทอง, ทั่วไป=ม่วงสว่าง)
+        saveKeywordAlertHighlight(prefs, matchedWord, isImportant)
 
         val defaultPlace = prefs.getString("placeId", "107778070777162") ?: "107778070777162"
         val foundPlace = placeRegex.find(combined)?.groupValues?.getOrNull(1) ?: defaultPlace
@@ -103,6 +103,7 @@ class DiscordAlertService : NotificationListenerService() {
                 val trig = Intent(this, OverlayService::class.java).apply {
                     action = "ACTION_IMPORTANT_TRIGGER"
                     putExtra("keyword", matchedWord)
+                    putExtra("isImportant", true)
                     putExtra("jobId", foundJobId ?: "")
                     putExtra("placeId", foundPlace)
                 }
@@ -123,7 +124,11 @@ class DiscordAlertService : NotificationListenerService() {
         }
     }
 
-    private fun saveKeywordAlertHighlight(prefs: SharedPreferences, isImportant: Boolean) {
+    private fun saveKeywordAlertHighlight(
+        prefs: SharedPreferences,
+        matchedWord: String,
+        isImportant: Boolean
+    ) {
         val now = System.currentTimeMillis()
         val prevUntil = prefs.getLong(PREF_ALERT_UNTIL_MS, 0L)
         val prevImportant = prefs.getBoolean(PREF_ALERT_IMPORTANT, false)
@@ -133,6 +138,7 @@ class DiscordAlertService : NotificationListenerService() {
         prefs.edit()
             .putLong(PREF_ALERT_UNTIL_MS, now + ALERT_HIGHLIGHT_DURATION_MS)
             .putBoolean(PREF_ALERT_IMPORTANT, isImportant)
+            .putString(PREF_ALERT_KEYWORD, matchedWord.take(40))
             .apply()
     }
 
@@ -238,6 +244,7 @@ class DiscordAlertService : NotificationListenerService() {
         const val PREF_ALARM_CAP_PCT = "alert_alarm_max_pct"
         const val PREF_ALERT_UNTIL_MS = "keyword_alert_until_ms"
         const val PREF_ALERT_IMPORTANT = "keyword_alert_important"
+        const val PREF_ALERT_KEYWORD = "keyword_alert_word"
         const val ALERT_HIGHLIGHT_DURATION_MS = 270_000L
 
         private val soundLock = Any()
