@@ -196,22 +196,30 @@ class OverlayService : Service() {
             updateButtonsState()
             Thread {
                 var ready = true
+                var fatalMsg: String? = null
                 if (cookie.isNotBlank()) {
                     val chk = testServerJoinable(targetPlace, jobId, cookie)
-                    if (chk.kind == "Queued" || chk.kind == "Dead" || chk.kind == "Unknown") {
-                        ready = false
+                    when (chk.kind) {
+                        "Fatal" -> {
+                            ready = false
+                            fatalMsg = chk.message.ifBlank { "status=${chk.status}" }
+                        }
+                        "Queued", "Dead", "Unknown" -> ready = false
                     }
                 }
                 val finalReady = ready
+                val finalFatalMsg = fatalMsg
                 mainHandler.post {
                     isJoining = false
                     updateButtonsState()
-                    if (finalReady) {
-                        launchRobloxServer(jobId, targetPlace, fromSaved = false, fromBack = false)
-                        // สแกนต่อเบื้องหลังทันทีเพื่อให้คิวถัดไป (Top2 หน้าท้าย + ห้องที่เหลือ) พร้อมกด ▶ ต่อได้
-                        startServerScan(autoJoinAfter = false, autoRescanLeft = 0)
-                    } else {
-                        startServerScan(autoJoinAfter = true, autoRescanLeft = 2)
+                    when {
+                        finalFatalMsg != null -> setStatus("ตรวจสถานะไม่ได้: $finalFatalMsg")
+                        finalReady -> {
+                            launchRobloxServer(jobId, targetPlace, fromSaved = false, fromBack = false)
+                            // สแกนต่อเบื้องหลังทันทีเพื่อให้คิวถัดไป (Top2 หน้าท้าย + ห้องที่เหลือ) พร้อมกด ▶ ต่อได้
+                            startServerScan(autoJoinAfter = false, autoRescanLeft = 0)
+                        }
+                        else -> startServerScan(autoJoinAfter = true, autoRescanLeft = 2)
                     }
                 }
             }.start()
@@ -841,16 +849,17 @@ class OverlayService : Service() {
             put("gamerTag", "")
         }.toString().toByteArray(Charsets.UTF_8)
 
-        for (poll in 1..2) {
+        for (poll in 1..3) {
             var resObj: JSONObject? = null
             for (tryCount in 1..2) {
                 try {
                     val conn = (URL("https://gamejoin.roblox.com/v1/join-game-instance").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 2500
-                        readTimeout = 2500
+                        connectTimeout = 4000
+                        readTimeout = 4000
                         doOutput = true
-                        setRequestProperty("Content-Type", "application/json")
+                        setFixedLengthStreamingMode(payload.size)
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         setRequestProperty("Accept", "application/json")
                         setRequestProperty("User-Agent", "Roblox/WinInet")
                         setRequestProperty("Referer", "https://www.roblox.com/")
@@ -869,7 +878,19 @@ class OverlayService : Service() {
                             csrfToken = nextCsrf
                             continue
                         }
-                        return JoinCheckResult("Unknown", status = -1, message = "HTTP $code")
+                        return JoinCheckResult("Fatal", status = 403, message = "Cookie หมดอายุ/ติดสิทธิ์ (HTTP 403)")
+                    }
+                    if (code == 401) {
+                        conn.disconnect()
+                        return JoinCheckResult("Fatal", status = 401, message = "Cookie หมดอายุ/ไม่ถูกต้อง (HTTP 401)")
+                    }
+                    if (code == 429) {
+                        conn.disconnect()
+                        return JoinCheckResult("Fatal", status = 429, message = "เช็กถี่เกินไป (HTTP 429) รอสักครู่")
+                    }
+                    if (code == 403) {
+                        conn.disconnect()
+                        return JoinCheckResult("Fatal", status = 403, message = "ตรวจสถานะไม่ได้ (HTTP 403)")
                     }
                     if (code !in 200..299) {
                         conn.disconnect()
@@ -890,14 +911,20 @@ class OverlayService : Service() {
 
             val qPos = resObj.optInt("queuePosition", 0)
             val st = resObj.optInt("status", -1)
-            val rawMsg = resObj.optString("message", "")
+            val rawMsg = if (resObj.isNull("message")) "" else resObj.optString("message", "")
             val msgLower = rawMsg.lowercase()
-            val hasJoin = !resObj.isNull("joinScript") || resObj.optString("joinScriptUrl", "").isNotBlank()
+            val hasJoin = !resObj.isNull("joinScript") ||
+                (!resObj.isNull("joinScriptUrl") && resObj.optString("joinScriptUrl", "").isNotBlank())
 
             if (qPos > 0) return JoinCheckResult("Queued", qPos, st, rawMsg)
             if (st == 2) return JoinCheckResult("Ready", 0, st, rawMsg)
             if (st == 6) return JoinCheckResult("Queued", qPos, st, rawMsg)
-            if (st in listOf(3, 4, 5, 10, 11, 12, 14, 15, 16, 17, 18)) {
+            // status 12 มักเกี่ยวกับสิทธิ์/Cookie จึงไม่ควรลบห้องทิ้งเป็นห้องตาย
+            if (st == 12) {
+                val detail = if (rawMsg.isNotBlank()) "status=12 $rawMsg" else "status=12 (เช็ก Cookie/สิทธิ์)"
+                return JoinCheckResult("Fatal", 0, st, detail)
+            }
+            if (st in listOf(3, 4, 5, 10, 11, 14, 15, 16, 17, 18)) {
                 return JoinCheckResult("Dead", 0, st, rawMsg)
             }
             if (st == 22) {
@@ -908,20 +935,20 @@ class OverlayService : Service() {
                 }
             }
             if (st == 0 || st == 1) {
-                if (poll == 1) {
-                    Thread.sleep(350)
+                if (poll < 3) {
+                    Thread.sleep(500)
                     continue
                 }
                 return if (hasJoin) {
                     JoinCheckResult("Ready", 0, st, rawMsg)
                 } else {
-                    JoinCheckResult("Unknown", 0, st, rawMsg)
+                    JoinCheckResult("Unknown", 0, st, if (rawMsg.isNotBlank()) "status=$st $rawMsg" else "status=$st")
                 }
             }
             return if (hasJoin) {
                 JoinCheckResult("Ready", 0, st, rawMsg)
             } else {
-                JoinCheckResult("Unknown", 0, st, rawMsg)
+                JoinCheckResult("Unknown", 0, st, if (rawMsg.isNotBlank()) "status=$st $rawMsg" else "status=$st")
             }
         }
         return JoinCheckResult("Unknown", status = -1, message = "")
@@ -966,18 +993,26 @@ class OverlayService : Service() {
             var chosenId: String? = null
             var needRescan = false
             var skippedUnknownCount = 0
+            var consecutiveUnknown = 0
             var skippedRemovedCount = 0
             var lastUnknownDetail = ""
+            var fatalMsg: String? = null
             try {
-                // เช็กต่อเนื่องได้สูงสุด 40 ห้อง (จาก Top2 หน้าท้าย + ห้องที่เหลือทั้งหมด) เพื่อให้ต่อคิวข้ามห้องเต็ม/คิวได้จริง
-                val maxCheck = minOf(40, candidates.size)
+                // จำกัดสูงสุด 15 ห้อง + เว้นจังหวะ 150ms กัน Roblox บล็อก HTTP 429
+                val maxCheck = minOf(15, candidates.size)
                 for (i in 0 until maxCheck) {
                     val cid = candidates[i]
                     val shortId = cid.take(8)
                     if (cookie.isNotBlank()) {
+                        if (i > 0) Thread.sleep(150)
                         mainHandler.post { setStatus("ตรวจสถานะห้อง $shortId (${i + 1}/$maxCheck)...") }
                         val chk = testServerJoinable(placeId, cid, cookie)
+                        if (chk.kind == "Fatal") {
+                            fatalMsg = formatUnknownDetail(chk)
+                            break
+                        }
                         if (chk.kind == "Queued" || chk.kind == "Dead") {
+                            consecutiveUnknown = 0
                             skippedRemovedCount++
                             dismissedIds.add(cid)
                             joinedHistory[cid] = System.currentTimeMillis() / 1000L
@@ -985,25 +1020,28 @@ class OverlayService : Service() {
                                 val qTxt = if (chk.queuePos > 0) " (คิวที่ ${chk.queuePos})" else ""
                                 "ห้อง $shortId ต้องต่อคิว$qTxt · ข้ามไปห้องถัดไป..."
                             } else {
-                                "ห้อง $shortId ปิดไปแล้ว · ข้ามไปห้องถัดไป..."
+                                "ห้อง $shortId ปิดไปแล้ว (status=${chk.status}) · ข้ามไปห้องถัดไป..."
                             }
                             mainHandler.post { setStatus(txt) }
                             continue
                         }
                         if (chk.kind == "Unknown") {
                             skippedUnknownCount++
+                            consecutiveUnknown++
                             val detail = formatUnknownDetail(chk)
                             lastUnknownDetail = detail
                             mainHandler.post {
-                                setStatus("ห้อง $shortId สถานะไม่แน่นอน ($detail) · ข้ามไปห้องถัดไป (ไม่ลบ)...")
+                                setStatus("ห้อง $shortId สถานะไม่แน่นอน ($detail) · ข้ามไปห้องถัดไป...")
                             }
+                            // ถ้าไม่แน่นอนติดกัน 3 ห้อง ให้หยุดทันทีแทนการไล่ข้ามทั้งรายการ
+                            if (consecutiveUnknown >= 3) break
                             continue
                         }
                     }
                     chosenId = cid
                     break
                 }
-                if (chosenId == null && (skippedRemovedCount > 0 || skippedUnknownCount == 0)) {
+                if (fatalMsg == null && chosenId == null && consecutiveUnknown < 3 && (skippedRemovedCount > 0 || skippedUnknownCount == 0)) {
                     needRescan = true
                 }
             } finally {
@@ -1011,13 +1049,16 @@ class OverlayService : Service() {
                 val finalNeedRescan = needRescan
                 val finalUnknownCount = skippedUnknownCount
                 val finalUnknownDetail = lastUnknownDetail
+                val finalFatalMsg = fatalMsg
                 mainHandler.post {
                     if (finalChosen != null) {
                         launchRobloxServer(finalChosen, placeId, fromSaved = false, fromBack = false)
                     }
                     isJoining = false
                     updateButtonsState()
-                    if (finalNeedRescan && !isScanning) {
+                    if (finalFatalMsg != null) {
+                        setStatus("หยุดตรวจ: $finalFatalMsg (เก็บรายการเดิมไว้)")
+                    } else if (finalNeedRescan && !isScanning) {
                         val nextAuto = autoJoinAfter && autoRescanLeft > 0
                         setStatus(
                             if (nextAuto) "ห้องชุดนี้ไม่ว่างแล้ว · สแกนใหม่เพื่อเข้าต่ออัตโนมัติ..."
@@ -1028,7 +1069,7 @@ class OverlayService : Service() {
                             autoRescanLeft = if (nextAuto) autoRescanLeft - 1 else 0
                         )
                     } else if (finalChosen == null && finalUnknownCount > 0) {
-                        setStatus("ไม่พบห้องที่ยืนยันพร้อมเข้า ($finalUnknownDetail) · เก็บรายการเดิมไว้")
+                        setStatus("ตรวจไม่ผ่าน ($finalUnknownDetail) · หยุดเพื่อเก็บรายการเดิมไว้")
                     }
                 }
             }
@@ -1049,6 +1090,7 @@ class OverlayService : Service() {
         Thread {
             var chosen: RoomRef? = null
             var fallbackQueue = false
+            var fatalMsg: String? = null
             try {
                 while (prevServers.isNotEmpty()) {
                     val prev = prevServers.removeAt(0)
@@ -1059,10 +1101,15 @@ class OverlayService : Service() {
                     if (cookie.isNotBlank()) {
                         mainHandler.post { setStatus("ตรวจเซิร์ฟเดิม $shortId...") }
                         val chk = testServerJoinable(pid, prev.id, cookie)
+                        if (chk.kind == "Fatal") {
+                            prevServers.add(0, prev)
+                            fatalMsg = formatUnknownDetail(chk)
+                            break
+                        }
                         if (chk.kind == "Queued" || chk.kind == "Dead" || chk.kind == "Unknown") {
                             val reason = when (chk.kind) {
                                 "Queued" -> "ต้องต่อคิว"
-                                "Dead" -> "ปิดไปแล้ว"
+                                "Dead" -> "ปิดไปแล้ว (status=${chk.status})"
                                 else -> "สถานะไม่แน่นอน (${formatUnknownDetail(chk)})"
                             }
                             mainHandler.post { setStatus("เซิร์ฟเดิม $shortId $reason · เลื่อนถัดไป...") }
@@ -1072,19 +1119,22 @@ class OverlayService : Service() {
                     chosen = RoomRef(prev.id, pid)
                     break
                 }
-                if (chosen == null) {
+                if (fatalMsg == null && chosen == null) {
                     fallbackQueue = true
                 }
             } finally {
                 val finalChosen = chosen
                 val finalFallback = fallbackQueue
+                val finalFatalMsg = fatalMsg
                 mainHandler.post {
                     if (finalChosen != null) {
                         launchRobloxServer(finalChosen.id, finalChosen.placeId, fromSaved = false, fromBack = true)
                     }
                     isJoining = false
                     updateButtonsState()
-                    if (finalFallback) {
+                    if (finalFatalMsg != null) {
+                        setStatus("หยุดตรวจ: $finalFatalMsg")
+                    } else if (finalFallback) {
                         val nextCands = getCandidateIds()
                         if (nextCands.isNotEmpty()) {
                             joinWithPrecheck(nextCands)
@@ -1143,6 +1193,12 @@ class OverlayService : Service() {
                     "Dead" -> {
                         ok = false
                         mainHandler.post { setStatus("ห้องที่ Save $shortId ปิดไปแล้ว · ยังไม่ย้ายห้อง") }
+                    }
+                    "Fatal" -> {
+                        ok = false
+                        mainHandler.post {
+                            setStatus("ห้องที่ Save $shortId ตรวจไม่ได้ (${formatUnknownDetail(chk)}) · ยังไม่ย้ายห้อง")
+                        }
                     }
                     "Unknown" -> {
                         ok = false
