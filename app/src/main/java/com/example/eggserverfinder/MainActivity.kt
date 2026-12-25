@@ -1,6 +1,8 @@
 package com.example.eggserverfinder
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -14,6 +16,11 @@ import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -133,6 +140,51 @@ class MainActivity : Activity() {
             styleInput(this)
         }
         root.addView(edtCookie)
+
+        val cookieBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 10, 0, 4)
+        }
+        val btnLoginCookie = Button(this).apply {
+            text = "ล็อกอิน Roblox ดึง Cookie"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = makeBoxBg("#1D4ED8", "#3B82F6")
+            setOnClickListener { showRobloxLoginDialog() }
+        }
+        val btnClearCookie = Button(this).apply {
+            text = "ล้าง Cookie"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            background = makeBoxBg("#3B1219", "#7F1D1D")
+            setOnClickListener {
+                edtCookie.setText("")
+                getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString("cookie", "").apply()
+                try {
+                    val cm = CookieManager.getInstance()
+                    cm.removeAllCookies(null)
+                    cm.flush()
+                } catch (_: Exception) {
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    "ล้าง Cookie แล้ว (จะเข้าห้องทันทีโดยไม่เช็กคิวก่อน)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        cookieBtns.addView(
+            btnLoginCookie,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.8f).apply { rightMargin = 10 }
+        )
+        cookieBtns.addView(
+            btnClearCookie,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(cookieBtns)
 
         addLabel(root, "Ping สูงสุด (ms)")
         edtMaxPing = EditText(this).apply {
@@ -752,10 +804,195 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sanitizeCookieValue(raw: String): String {
+        return raw
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+            .trim('"')
+            .removePrefix(".ROBLOSECURITY=")
+            .trim()
+    }
+
+    private fun extractRobloSecurityCookie(): String? {
+        val cm = CookieManager.getInstance()
+        try {
+            cm.flush()
+        } catch (_: Exception) {
+        }
+        val candidates = listOf(
+            cm.getCookie("https://www.roblox.com"),
+            cm.getCookie("https://roblox.com")
+        )
+        for (header in candidates) {
+            if (header.isNullOrBlank()) continue
+            val parts = header.split(";")
+            for (part in parts) {
+                val trimmed = part.trim()
+                if (trimmed.startsWith(".ROBLOSECURITY=")) {
+                    val value = sanitizeCookieValue(trimmed)
+                    if (value.length > 40) return value
+                }
+            }
+        }
+        return null
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun showRobloxLoginDialog() {
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0F17"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(24, 20, 20, 16)
+            setBackgroundColor(Color.parseColor("#0F172A"))
+        }
+
+        val txtHint = TextView(this).apply {
+            text = "ล็อกอิน Roblox แล้วระบบจะดึง Cookie ให้เอง"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12.5f
+        }
+
+        var captured = false
+        val webView = WebView(this)
+
+        fun tryCaptureCookie(showMissingToast: Boolean) {
+            if (captured) return
+            val found = extractRobloSecurityCookie()
+            if (found != null) {
+                captured = true
+                edtCookie.setText(found)
+                getSharedPreferences(DiscordAlertService.PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString("cookie", found).apply()
+                Toast.makeText(
+                    this@MainActivity,
+                    "ดึงและบันทึก Cookie สำเร็จแล้ว",
+                    Toast.LENGTH_SHORT
+                ).show()
+                dialog.dismiss()
+            } else if (showMissingToast) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "ยังไม่พบ Cookie กรุณาล็อกอินให้เสร็จก่อน",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val btnGrab = Button(this).apply {
+            text = "ดึง Cookie"
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            setPadding(20, 8, 20, 8)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = makeBoxBg("#059669", "#10B981")
+            setOnClickListener { tryCaptureCookie(showMissingToast = true) }
+        }
+
+        val btnClose = Button(this).apply {
+            text = "ปิด"
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setPadding(20, 8, 20, 8)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = makeBoxBg("#3B1219", "#7F1D1D")
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        topBar.addView(txtHint, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(
+            btnGrab,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = 10 }
+        )
+        topBar.addView(btnClose)
+        container.addView(topBar)
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            @Suppress("DEPRECATION")
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+            allowFileAccess = false
+            allowContentAccess = false
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val scheme = request?.url?.scheme?.lowercase() ?: return false
+                // ป้องกันเด้งออกแอป Roblox หรือ error ERR_UNKNOWN_URL_SCHEME ระหว่างล็อกอิน
+                return scheme != "http" && scheme != "https"
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                val safeUrl = url.orEmpty().lowercase()
+                if (safeUrl.contains("roblox.com") && !safeUrl.contains("/login")) {
+                    tryCaptureCookie(showMissingToast = false)
+                }
+            }
+        }
+
+        container.addView(
+            webView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        dialog.setContentView(container)
+        dialog.setOnDismissListener {
+            try {
+                webView.stopLoading()
+                webView.destroy()
+            } catch (_: Exception) {
+            }
+        }
+        dialog.show()
+        // ล้างเซสชันเก่าใน WebView ก่อนหน้า เพื่อป้องกันการดึง Cookie ตัวเก่าที่หมดอายุ (HTTP 401)
+        cm.removeAllCookies {
+            cm.flush()
+            runOnUiThread {
+                if (dialog.isShowing && !captured) {
+                    webView.loadUrl("https://www.roblox.com/login")
+                }
+            }
+        }
+    }
+
     private fun saveSettings() {
         val rawPlace = edtPlaceId.text.toString().trim()
         val cleanPlace = rawPlace.replace(Regex("[^0-9]"), "").ifEmpty { "107778070777162" }
-        val cleanCookie = edtCookie.text.toString().replace("\r", "").replace("\n", "").trim()
+        val cleanCookie = sanitizeCookieValue(edtCookie.text.toString())
         val maxPing = edtMaxPing.text.toString().toIntOrNull()?.coerceIn(10, 2000) ?: 100
         val maxPages = (spnPages.selectedItemPosition + 1).coerceIn(1, 7)
         val sortMode = sortValues.getOrElse(spnSort.selectedItemPosition) { "players_asc" }
